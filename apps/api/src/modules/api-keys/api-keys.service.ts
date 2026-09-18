@@ -159,11 +159,7 @@ export class ApiKeysService {
         .returning();
 
       if (!deleted) {
-        const [deletedById] = await db
-          .delete(apiKeys)
-          .where(eq(apiKeys.id, id))
-          .returning();
-        if (!deletedById) throw new NotFoundException('API Key not found');
+        throw new NotFoundException('API Key not found or you do not have permission to revoke it');
       }
       return { success: true, message: 'API key revoked' };
     } catch (err: any) {

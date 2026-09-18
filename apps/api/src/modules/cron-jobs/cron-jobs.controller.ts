@@ -34,38 +34,38 @@ export class CronJobsController {
 
   @Get(':id')
   @ApiOperation({ summary: 'Get details for a specific cron job' })
-  async getOne(@Param('id') id: string) {
-    return this.cronJobsService.getJobById(id);
+  async getOne(@Req() req: any, @Param('id') id: string) {
+    return this.cronJobsService.getJobById(id, req.organizationId, req.userId);
   }
 
   @Patch(':id')
   @ApiOperation({ summary: 'Update an existing cron job' })
   async update(@Req() req: any, @Param('id') id: string, @Body() dto: UpdateCronJobDto) {
-    return this.cronJobsService.updateJob(id, req.organizationId, dto);
+    return this.cronJobsService.updateJob(id, req.organizationId, req.userId, dto);
   }
 
   @Delete(':id')
   @ApiOperation({ summary: 'Delete a cron job' })
   async delete(@Req() req: any, @Param('id') id: string) {
-    return this.cronJobsService.deleteJob(id, req.organizationId);
+    return this.cronJobsService.deleteJob(id, req.organizationId, req.userId);
   }
 
   @Get(':id/runs')
   @ApiOperation({ summary: 'Get execution history logs for a specific cron job' })
   @ApiQuery({ name: 'limit', required: false, example: 50 })
-  async getRuns(@Param('id') id: string, @Query('limit') limit = 50) {
-    return this.cronJobsService.getJobRuns(id, Number(limit));
+  async getRuns(@Req() req: any, @Param('id') id: string, @Query('limit') limit = 50) {
+    return this.cronJobsService.getJobRuns(id, req.organizationId, req.userId, Number(limit));
   }
 
   @Post(':id/execute')
   @ApiOperation({ summary: 'Trigger immediate execution of a job (Run Now)' })
-  async executeNow(@Param('id') id: string) {
-    return this.cronJobsService.triggerImmediateRun(id);
+  async executeNow(@Req() req: any, @Param('id') id: string) {
+    return this.cronJobsService.triggerImmediateRun(id, req.organizationId, req.userId);
   }
 
   @Post(':id/trigger')
   @ApiOperation({ summary: 'Trigger immediate execution alias' })
-  async triggerNow(@Param('id') id: string) {
-    return this.cronJobsService.triggerImmediateRun(id);
+  async triggerNow(@Req() req: any, @Param('id') id: string) {
+    return this.cronJobsService.triggerImmediateRun(id, req.organizationId, req.userId);
   }
 }

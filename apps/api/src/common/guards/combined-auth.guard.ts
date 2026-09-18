@@ -105,10 +105,21 @@ export class CombinedAuthGuard implements CanActivate {
                 .returning();
               req.organizationId = newOrg.id;
             } catch {
-              // Fallback to any active org in database
-              const [anyOrg] = await db.select({ id: organizations.id }).from(organizations).limit(1);
-              if (anyOrg) {
-                req.organizationId = anyOrg.id;
+              // Retry with random suffix to ensure unique slug without leaking or attaching to another user's org
+              try {
+                const uniqueSlug = `${slug}-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`;
+                const [retryOrg] = await db
+                  .insert(organizations)
+                  .values({
+                    name: `${req.userEmail?.split('@')[0] || 'Personal'}'s Organization`,
+                    slug: uniqueSlug,
+                    ownerId: this.isUuid(req.userId) ? req.userId : undefined,
+                    planId: 'free',
+                  })
+                  .returning();
+                req.organizationId = retryOrg.id;
+              } catch {
+                // If org creation fails, keep req.organizationId unset; do NOT steal another user's org
               }
             }
           }

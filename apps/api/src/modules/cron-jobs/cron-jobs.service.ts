@@ -194,11 +194,19 @@ export class CronJobsService implements OnModuleInit {
     return job;
   }
 
-  async updateJob(id: string, organizationId: string, dto: UpdateCronJobDto) {
+  async updateJob(id: string, organizationId: string, userIdOrDto?: string | UpdateCronJobDto, maybeDto?: UpdateCronJobDto) {
+    const userId = typeof userIdOrDto === 'string' ? userIdOrDto : undefined;
+    const dto: UpdateCronJobDto = (typeof userIdOrDto === 'object' ? userIdOrDto : maybeDto) || {};
+
+    const resolvedOrgId = await this.ensureOrganizationId(organizationId, userId);
+    if (!resolvedOrgId) {
+      throw new ForbiddenException('Invalid organization or access denied');
+    }
+
     const [existing] = await db
       .select()
       .from(cronJobs)
-      .where(and(eq(cronJobs.id, id), eq(cronJobs.organizationId, organizationId)))
+      .where(and(eq(cronJobs.id, id), eq(cronJobs.organizationId, resolvedOrgId)))
       .limit(1);
 
     if (!existing) {
@@ -208,16 +216,16 @@ export class CronJobsService implements OnModuleInit {
     // Validate Interval if schedule changed
     if (dto.schedule) {
       const intervalSeconds = this.getScheduleIntervalSeconds(dto.schedule, dto.timezone || existing.timezone);
-      await this.entitlementsService.assertCanSetInterval(organizationId, intervalSeconds);
+      await this.entitlementsService.assertCanSetInterval(resolvedOrgId, intervalSeconds);
     }
 
     // Check limits when re-enabling a disabled job
     if (dto.enabled === true && !existing.enabled) {
-      const caps = await this.entitlementsService.getCapabilities(organizationId);
+      const caps = await this.entitlementsService.getCapabilities(resolvedOrgId);
       const [activeCount] = await db
         .select({ value: count() })
         .from(cronJobs)
-        .where(and(eq(cronJobs.organizationId, organizationId), eq(cronJobs.enabled, true)));
+        .where(and(eq(cronJobs.organizationId, resolvedOrgId), eq(cronJobs.enabled, true)));
 
       const currentActive = activeCount?.value ? Number(activeCount.value) : 0;
       if (currentActive >= caps.maxJobs) {
@@ -229,7 +237,7 @@ export class CronJobsService implements OnModuleInit {
       // Also verify interval for the re-enabled job
       const scheduleToCheck = dto.schedule || existing.schedule;
       const intervalSeconds = this.getScheduleIntervalSeconds(scheduleToCheck, dto.timezone || existing.timezone);
-      await this.entitlementsService.assertCanSetInterval(organizationId, intervalSeconds);
+      await this.entitlementsService.assertCanSetInterval(resolvedOrgId, intervalSeconds);
     }
 
     // Recompute nextRunAt if schedule or timezone updated
@@ -263,37 +271,44 @@ export class CronJobsService implements OnModuleInit {
         ...(dto.notificationChannelIds !== undefined ? { notificationChannelIds: dto.notificationChannelIds } : {}),
         updatedAt: new Date(),
       })
-      .where(eq(cronJobs.id, id))
+      .where(and(eq(cronJobs.id, id), eq(cronJobs.organizationId, resolvedOrgId)))
       .returning();
 
     this.logger.log(`Updated cron job ${updated.name} (${updated.id})`);
     return updated;
   }
 
-  async deleteJob(id: string, organizationId: string) {
+  async deleteJob(id: string, organizationId: string, userId?: string) {
+    const resolvedOrgId = await this.ensureOrganizationId(organizationId, userId);
+    if (!resolvedOrgId) {
+      throw new ForbiddenException('Invalid organization or access denied');
+    }
+
     const [existing] = await db
       .select()
       .from(cronJobs)
-      .where(eq(cronJobs.id, id))
+      .where(and(eq(cronJobs.id, id), eq(cronJobs.organizationId, resolvedOrgId)))
       .limit(1);
 
     if (!existing) {
-      throw new NotFoundException('Cron job not found');
+      throw new NotFoundException('Cron job not found or you do not have permission to delete it');
     }
 
     // 1. Delete associated execution runs first to avoid Foreign Key constraint violation
     await db.delete(cronJobRuns).where(eq(cronJobRuns.cronJobId, id));
 
-    // 2. Delete the cron job
-    await db.delete(cronJobs).where(eq(cronJobs.id, id));
+    // 2. Delete the cron job scoped strictly to this organization
+    await db
+      .delete(cronJobs)
+      .where(and(eq(cronJobs.id, id), eq(cronJobs.organizationId, resolvedOrgId)));
 
-    this.logger.log(`Deleted cron job ${existing.name} (${id})`);
+    this.logger.log(`Deleted cron job ${existing.name} (${id}) for org ${resolvedOrgId}`);
     return { success: true, message: `Cronjob ${existing.name} deleted successfully` };
   }
 
   private async ensureOrganizationId(organizationId?: string, userId?: string): Promise<string | null> {
     try {
-      if (organizationId && organizationId !== '00000000-0000-0000-0000-000000000000') {
+      if (organizationId && organizationId !== '00000000-0000-0000-0000-000000000000' && this.isUuid(organizationId)) {
         const [existing] = await db
           .select({ id: organizations.id })
           .from(organizations)
@@ -302,28 +317,29 @@ export class CronJobsService implements OnModuleInit {
         if (existing) return existing.id;
       }
 
-      if (userId) {
+      if (userId && this.isUuid(userId)) {
         const [userOrg] = await db
           .select({ id: organizations.id })
           .from(organizations)
           .where(eq(organizations.ownerId, userId))
           .limit(1);
         if (userOrg) return userOrg.id;
+
+        // Create organization uniquely for this user
+        const slug = `personal-${Date.now().toString(36)}-${userId.slice(0, 8)}`;
+        const [newOrg] = await db
+          .insert(organizations)
+          .values({
+            name: 'Personal Workspace',
+            slug,
+            ownerId: userId,
+            planId: 'free',
+          })
+          .returning();
+        return newOrg.id;
       }
 
-      const [firstOrg] = await db.select({ id: organizations.id }).from(organizations).limit(1);
-      if (firstOrg) return firstOrg.id;
-
-      const [newOrg] = await db
-        .insert(organizations)
-        .values({
-          name: 'Personal Workspace',
-          slug: `personal-${Date.now()}`,
-          ownerId: userId || undefined,
-          planId: 'free',
-        })
-        .returning();
-      return newOrg.id;
+      return null;
     } catch (err: any) {
       this.logger.warn(`Failed to resolve/create organization ID: ${err.message}`);
       return null;
@@ -337,64 +353,23 @@ export class CronJobsService implements OnModuleInit {
 
   private async getUserCronJobs(organizationId?: string, userId?: string) {
     try {
-      const orgIds = new Set<string>();
-      if (organizationId && organizationId !== '00000000-0000-0000-0000-000000000000' && this.isUuid(organizationId)) {
-        orgIds.add(organizationId);
-      }
-      orgIds.add('00000000-0000-0000-0000-000000000000');
-
-      if (userId && this.isUuid(userId)) {
-        try {
-          const userOrgs = await db
-            .select({ id: organizations.id })
-            .from(organizations)
-            .where(eq(organizations.ownerId, userId));
-          userOrgs.forEach((o) => orgIds.add(o.id));
-        } catch (err: any) {
-          this.logger.warn(`Failed to fetch user organizations: ${err.message}`);
-        }
+      const resolvedOrgId = await this.ensureOrganizationId(organizationId, userId);
+      if (!resolvedOrgId) {
+        return [];
       }
 
-      if (orgIds.size === 0) {
-        try {
-          const [firstOrg] = await db.select({ id: organizations.id }).from(organizations).limit(1);
-          if (firstOrg) orgIds.add(firstOrg.id);
-        } catch (err: any) {
-          this.logger.warn(`Failed to fetch fallback organization: ${err.message}`);
-        }
-      }
-
-      const orgIdArray = Array.from(orgIds).filter((id) => this.isUuid(id));
-      const conditions: any[] = [
-        isNull(cronJobs.createdById),
-        eq(cronJobs.createdById, '00000000-0000-0000-0000-000000000001'),
-      ];
-
-      if (orgIdArray.length === 1) {
-        conditions.push(eq(cronJobs.organizationId, orgIdArray[0]));
-      } else if (orgIdArray.length > 1) {
-        conditions.push(inArray(cronJobs.organizationId, orgIdArray));
-      }
-
-      if (userId && this.isUuid(userId)) {
-        conditions.push(eq(cronJobs.createdById, userId));
-      }
-
-      let jobs = await db
+      // Strictly return cron jobs belonging to this organization only.
+      // Absolutely no cross-tenant fallback or returning other users' jobs!
+      const jobs = await db
         .select()
         .from(cronJobs)
-        .where(or(...conditions))
+        .where(eq(cronJobs.organizationId, resolvedOrgId))
         .orderBy(desc(cronJobs.createdAt));
-
-      // Safety net: If filtered query returns 0 jobs, return ALL jobs in database so user data is never lost or hidden
-      if (jobs.length === 0) {
-        jobs = await db.select().from(cronJobs).orderBy(desc(cronJobs.createdAt));
-      }
 
       return jobs;
     } catch (err: any) {
-      this.logger.warn(`getUserCronJobs error: ${err.message}, falling back to returning all cronJobs`);
-      return db.select().from(cronJobs).orderBy(desc(cronJobs.createdAt));
+      this.logger.error(`getUserCronJobs error: ${err.message}`);
+      return [];
     }
   }
 
@@ -406,7 +381,7 @@ export class CronJobsService implements OnModuleInit {
       return await Promise.all(
         jobs.map(async (job) => {
           try {
-            const rawRuns = await this.getJobRuns(job.id, 10);
+            const rawRuns = await this.getJobRuns(job.id, organizationId, userId, 10);
             const logs = rawRuns.map((r) => ({
               ...r,
               statusCode: r.httpStatus,
@@ -433,11 +408,21 @@ export class CronJobsService implements OnModuleInit {
     }
   }
 
-  async getJobById(id: string) {
-    const [job] = await db.select().from(cronJobs).where(eq(cronJobs.id, id)).limit(1);
-    if (!job) throw new NotFoundException('Cron job not found');
+  async getJobById(id: string, organizationId?: string, userId?: string) {
+    const resolvedOrgId = await this.ensureOrganizationId(organizationId, userId);
+    if (!resolvedOrgId) {
+      throw new ForbiddenException('Invalid organization or access denied');
+    }
 
-    const rawRuns = await this.getJobRuns(job.id, 50);
+    const [job] = await db
+      .select()
+      .from(cronJobs)
+      .where(and(eq(cronJobs.id, id), eq(cronJobs.organizationId, resolvedOrgId)))
+      .limit(1);
+
+    if (!job) throw new NotFoundException('Cron job not found or you do not have permission to view it');
+
+    const rawRuns = await this.getJobRuns(job.id, resolvedOrgId, userId, 50);
     const logs = rawRuns.map((r) => ({
       ...r,
       statusCode: r.httpStatus,
@@ -452,28 +437,28 @@ export class CronJobsService implements OnModuleInit {
     };
   }
 
-  async getJobRuns(cronJobId: string, limit = 50) {
-    const [job] = await db
-      .select({ organizationId: cronJobs.organizationId })
-      .from(cronJobs)
-      .where(eq(cronJobs.id, cronJobId))
-      .limit(1);
-
-    if (job) {
-      const caps = await this.entitlementsService.getCapabilities(job.organizationId);
-      const retentionCutoff = new Date(Date.now() - caps.historyRetentionDays * 24 * 60 * 60 * 1000);
-      return db
-        .select()
-        .from(cronJobRuns)
-        .where(and(eq(cronJobRuns.cronJobId, cronJobId), gte(cronJobRuns.startedAt, retentionCutoff)))
-        .orderBy(desc(cronJobRuns.startedAt))
-        .limit(limit);
+  async getJobRuns(cronJobId: string, organizationId?: string, userId?: string, limit = 50) {
+    const resolvedOrgId = await this.ensureOrganizationId(organizationId, userId);
+    if (!resolvedOrgId) {
+      throw new ForbiddenException('Invalid organization or access denied');
     }
 
+    const [job] = await db
+      .select({ id: cronJobs.id, organizationId: cronJobs.organizationId })
+      .from(cronJobs)
+      .where(and(eq(cronJobs.id, cronJobId), eq(cronJobs.organizationId, resolvedOrgId)))
+      .limit(1);
+
+    if (!job) {
+      throw new NotFoundException('Cron job not found or you do not have permission to view its history');
+    }
+
+    const caps = await this.entitlementsService.getCapabilities(job.organizationId);
+    const retentionCutoff = new Date(Date.now() - caps.historyRetentionDays * 24 * 60 * 60 * 1000);
     return db
       .select()
       .from(cronJobRuns)
-      .where(eq(cronJobRuns.cronJobId, cronJobId))
+      .where(and(eq(cronJobRuns.cronJobId, cronJobId), gte(cronJobRuns.startedAt, retentionCutoff)))
       .orderBy(desc(cronJobRuns.startedAt))
       .limit(limit);
   }
@@ -685,9 +670,19 @@ export class CronJobsService implements OnModuleInit {
     };
   }
 
-  async triggerImmediateRun(id: string) {
-    const [job] = await db.select().from(cronJobs).where(eq(cronJobs.id, id)).limit(1);
-    if (!job) throw new NotFoundException('Cron job not found');
+  async triggerImmediateRun(id: string, organizationId?: string, userId?: string) {
+    const resolvedOrgId = await this.ensureOrganizationId(organizationId, userId);
+    if (!resolvedOrgId) {
+      throw new ForbiddenException('Invalid organization or access denied');
+    }
+
+    const [job] = await db
+      .select()
+      .from(cronJobs)
+      .where(and(eq(cronJobs.id, id), eq(cronJobs.organizationId, resolvedOrgId)))
+      .limit(1);
+
+    if (!job) throw new NotFoundException('Cron job not found or you do not have permission to execute it');
 
     // 1. Execute immediately and record run log synchronously
     const runResult = await this.executeJob(job);

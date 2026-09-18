@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import {
   BookOpen,
   Search,
@@ -431,70 +431,100 @@ export default function DocsPage() {
     return matchesCategory && matchesSearch;
   });
 
+  const location = useLocation();
+  const isDashboard = location.pathname.startsWith('/dashboard');
   const activeTopic = DOCUMENTATION_TOPICS.find((t) => t.id === selectedTopicId) || filteredTopics[0] || DOCUMENTATION_TOPICS[0];
 
   return (
     <div
-      className={`min-h-screen font-sans transition-colors ${
-        dark ? 'bg-zinc-950 text-zinc-100' : 'bg-slate-50 text-zinc-900'
+      className={`font-sans transition-colors ${
+        isDashboard
+          ? ''
+          : `min-h-screen ${dark ? 'bg-zinc-950 text-zinc-100' : 'bg-slate-50 text-zinc-900'}`
       }`}
     >
-      {/* Top Header Bar */}
-      <header
-        className={`border-b px-4 sm:px-8 py-3.5 sticky top-0 z-40 backdrop-blur ${
-          dark ? 'border-zinc-800 bg-zinc-950/95' : 'border-zinc-200 bg-white/95'
-        }`}
-      >
-        <div className="max-w-7xl mx-auto flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <Link
-              to="/dashboard/schedules"
-              className={`p-1.5 rounded-md border transition-colors ${
-                dark
-                  ? 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-100'
-                  : 'border-zinc-300 bg-white text-zinc-600 hover:text-zinc-900'
-              }`}
-              title="Return to Dashboard"
-            >
-              <ArrowLeft className="w-4 h-4" />
-            </Link>
+      {/* Standalone Public Header Bar (only rendered outside of AppShell dashboard) */}
+      {!isDashboard && (
+        <header
+          className={`border-b px-4 sm:px-8 py-3.5 sticky top-0 z-40 backdrop-blur ${
+            dark ? 'border-zinc-800 bg-zinc-950/95' : 'border-zinc-200 bg-white/95'
+          }`}
+        >
+          <div className="max-w-7xl mx-auto flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <Link
+                to="/"
+                className="flex items-center gap-2"
+                title="Return to Home"
+              >
+                <div 
+                  style={{ backgroundColor: 'var(--accent)' }}
+                  className="w-6 h-6 rounded flex items-center justify-center font-mono font-bold text-xs text-white shadow-sm"
+                >
+                  SC
+                </div>
+                <span className="font-semibold text-sm tracking-tight text-zinc-900 dark:text-zinc-100">
+                  Samast Cron
+                </span>
+              </Link>
+              <div className="h-4 w-px bg-zinc-300 dark:bg-zinc-700 mx-1" />
+              <div>
+                <h1 className="text-sm sm:text-base font-bold tracking-tight flex items-center gap-1.5">
+                  <BookOpen className="w-4 h-4 text-[var(--accent)]" />
+                  <span>Documentation &amp; Master Guide</span>
+                </h1>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2.5">
+              <button
+                onClick={toggleTheme}
+                className={`p-2 rounded-md border transition-colors ${
+                  dark
+                    ? 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:text-white'
+                    : 'border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100'
+                }`}
+                title={dark ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+              >
+                {dark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-zinc-700" />}
+              </button>
+
+              <Link
+                to="/dashboard"
+                className="flex items-center gap-1.5 text-xs font-semibold px-3.5 py-2 rounded-md btn-accent shadow-sm transition-all"
+              >
+                <Zap className="w-3.5 h-3.5" />
+                <span>Go to Dashboard</span>
+              </Link>
+            </div>
+          </div>
+        </header>
+      )}
+
+      {/* Main Documentation Shell */}
+      <div className={`max-w-7xl mx-auto ${isDashboard ? 'space-y-6' : 'px-4 sm:px-8 py-8 space-y-6'}`}>
+        {/* Dashboard In-Page Header Banner (seamless with dashboard layout) */}
+        {isDashboard && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-2 border-b border-zinc-200 dark:border-zinc-800">
             <div>
-              <h1 className="text-base sm:text-lg font-bold tracking-tight flex items-center gap-2">
-                <BookOpen className="w-4.5 h-4.5 text-[var(--accent)]" />
-                <span>Samast Cron Documentation &amp; Master Guide</span>
+              <h1 className="text-xl sm:text-2xl font-bold tracking-tight flex items-center gap-2 text-zinc-900 dark:text-white">
+                <BookOpen className="w-5 h-5 text-[var(--accent)]" />
+                <span>Documentation &amp; Master Guide</span>
               </h1>
-              <p className={`text-xs ${dark ? 'text-zinc-400' : 'text-zinc-500'}`}>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
                 From basic cron concepts to production-grade industry implementations.
               </p>
             </div>
-          </div>
-
-          <div className="flex items-center gap-2.5">
-            <button
-              onClick={toggleTheme}
-              className={`p-2 rounded-md border transition-colors ${
-                dark
-                  ? 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:text-white'
-                  : 'border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100'
-              }`}
-              title={dark ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-            >
-              {dark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-zinc-700" />}
-            </button>
 
             <Link
               to="/dashboard/schedules/new"
-              className="flex items-center gap-1.5 text-xs font-semibold px-3.5 py-2 rounded-md btn-accent shadow-sm transition-all"
+              className="flex items-center gap-1.5 text-xs font-semibold px-3.5 py-2 rounded-md btn-accent shadow-sm transition-all self-start sm:self-auto"
             >
               <Zap className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Create Cronjob</span>
+              <span>Create Cronjob</span>
             </Link>
           </div>
-        </div>
-      </header>
-
-      {/* Main Documentation Shell */}
-      <div className="max-w-7xl mx-auto px-4 sm:px-8 py-8 space-y-6">
+        )}
         {/* Search & Category Filter Header */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 p-4 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 shadow-xs">
           <div className="relative flex-1">
