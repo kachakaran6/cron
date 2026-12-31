@@ -1,18 +1,19 @@
 import React, { useState, useEffect } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   ArrowRight, ExternalLink, Clock, Activity, ShieldCheck,
   Globe, Zap, Lock, Sun, Moon, Terminal, Key, AlertTriangle,
   Play, CheckCircle2, Check, Sparkles, Building2, HelpCircle,
   Mail, Phone, Layers, X, Copy, CheckCheck, ChevronDown,
-  ChevronUp, Shield, Server, FileText
+  ChevronUp, Shield, Server, FileText, QrCode
 } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
 import { Footer } from '../components/layout/Footer';
-import { fetchGumroadTiers } from '../services/api';
+import { fetchGumroadTiers, fetchBillingConfig } from '../services/api';
 import { SEOHead } from '../components/seo/SEOHead';
+import YoupiCheckoutModal from '../features/billing/YoupiCheckoutModal';
 
 const CURL_SNIPPET = `curl -X POST https://cron.samast.pro/api/v1/jobs \\
   -H "X-API-Key: cr_live_••••••••••••••••••••••••" \\
@@ -231,6 +232,7 @@ function CronSchedulerVisualizer({ dark }: { dark: boolean }) {
 }
 
 export default function LandingPage() {
+  const navigate = useNavigate();
   const { theme, toggleTheme } = useTheme();
   const { isAuthenticated, user } = useAuth();
   const dark = theme === 'dark';
@@ -239,11 +241,23 @@ export default function LandingPage() {
   const [currency, setCurrency] = useState<'INR' | 'USD'>('INR');
   const [isEnterpriseModalOpen, setIsEnterpriseModalOpen] = useState(false);
   const [copiedTemplate, setCopiedTemplate] = useState(false);
+  const [youpiModalOpen, setYoupiModalOpen] = useState(false);
 
   const { data: gumroadData } = useQuery({
     queryKey: ['public-pricing-tiers', user?.email],
     queryFn: () => fetchGumroadTiers(user?.email),
   });
+
+  const { data: billingConfig } = useQuery({
+    queryKey: ['billing-config'],
+    queryFn: fetchBillingConfig,
+  });
+
+  const youpiEnabled =
+    billingConfig?.youpi?.enabled ??
+    gumroadData?.youpiEnabled ??
+    gumroadData?.gateways?.youpi ??
+    false;
 
   const p = gumroadData?.pricing;
   const plans = gumroadData?.plans;
@@ -668,12 +682,38 @@ Thank you!`;
                   </div>
                 </div>
 
-                <div className="pt-6 space-y-2">
+                <div className="pt-6 space-y-2.5">
+                  {youpiEnabled && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!isAuthenticated) {
+                          navigate('/login?redirect=/');
+                          return;
+                        }
+                        setYoupiModalOpen(true);
+                      }}
+                      className="w-full inline-flex items-center justify-center gap-2 text-xs font-bold px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white shadow-md transition-all text-center cursor-pointer"
+                    >
+                      <QrCode className="w-3.5 h-3.5" />
+                      <span>
+                        Pay with UPI ({isYearly ? `₹${inrAnnual.toLocaleString()}/yr` : `₹${inrMonthly.toLocaleString()}/mo`})
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-white/20 text-[10px] font-bold">
+                        0% Fee
+                      </span>
+                    </button>
+                  )}
+
                   <a
                     href={checkoutUrl}
                     target="_blank"
                     rel="noreferrer"
-                    className="w-full inline-flex items-center justify-center gap-2 text-xs font-bold px-4 py-2.5 rounded-xl btn-accent shadow-md hover:opacity-95 transition-all text-center"
+                    className={`w-full inline-flex items-center justify-center gap-2 text-xs font-bold px-4 py-2.5 rounded-xl transition-all text-center ${
+                      youpiEnabled
+                        ? 'border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/80 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                        : 'btn-accent shadow-md hover:opacity-95'
+                    }`}
                   >
                     <span>
                       {currency === 'INR'
@@ -683,7 +723,9 @@ Thank you!`;
                     <ExternalLink className="w-3.5 h-3.5" />
                   </a>
                   <p className="text-[10px] text-center text-zinc-500">
-                    Instant License Key delivered • Cancel anytime • Tax Invoice included
+                    {youpiEnabled
+                      ? 'Instant UPI activation (0% fee) via YouPI-PG or global cards via Gumroad'
+                      : 'Instant License Key delivered • Cancel anytime • Tax Invoice included'}
                   </p>
                 </div>
               </div>
@@ -1200,6 +1242,13 @@ Thank you!`;
           </div>
         </div>
       )}
+
+      <YoupiCheckoutModal
+        isOpen={youpiModalOpen}
+        onClose={() => setYoupiModalOpen(false)}
+        planId={isYearly ? 'annual' : 'pro'}
+        onActivated={() => navigate('/dashboard/billing')}
+      />
 
       {/* ── Footer ────────────────────────────────────────────────── */}
       <Footer dark={dark} />
