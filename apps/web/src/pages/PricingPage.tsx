@@ -1,38 +1,48 @@
 import React, { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   Check,
-  Zap,
-  Shield,
-  Clock,
   Sparkles,
   ExternalLink,
-  HelpCircle,
-  Layers,
   ArrowRight,
   Building2,
   Mail,
   X,
   Copy,
   CheckCheck,
+  QrCode,
 } from 'lucide-react';
-import { fetchGumroadTiers } from '../services/api';
+import { fetchGumroadTiers, fetchBillingConfig } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import Footer from '../components/layout/Footer';
 import { SEOHead } from '../components/seo/SEOHead';
+import YoupiCheckoutModal from '../features/billing/YoupiCheckoutModal';
 
 export default function PricingPage() {
   const { user } = useAuth();
+  const navigate = useNavigate();
   const [isYearly, setIsYearly] = useState(false);
   const [currency, setCurrency] = useState<'USD' | 'INR'>('INR');
   const [isEnterpriseModalOpen, setIsEnterpriseModalOpen] = useState(false);
   const [copiedTemplate, setCopiedTemplate] = useState(false);
+  const [youpiModalOpen, setYoupiModalOpen] = useState(false);
 
   const { data } = useQuery({
     queryKey: ['public-pricing-tiers', user?.email],
     queryFn: () => fetchGumroadTiers(user?.email),
   });
+
+  const { data: billingConfig } = useQuery({
+    queryKey: ['billing-config'],
+    queryFn: fetchBillingConfig,
+  });
+
+  const youpiEnabled =
+    billingConfig?.youpi?.enabled ??
+    data?.youpiEnabled ??
+    data?.gateways?.youpi ??
+    false;
 
   const p = data?.pricing;
   const plans = data?.plans;
@@ -307,12 +317,38 @@ export default function PricingPage() {
               </div>
             </div>
 
-            <div className="pt-8 space-y-2">
+            <div className="pt-8 space-y-2.5">
+              {youpiEnabled && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!user) {
+                      navigate('/login?redirect=/pricing');
+                      return;
+                    }
+                    setYoupiModalOpen(true);
+                  }}
+                  className="w-full inline-flex items-center justify-center gap-2 text-xs font-bold px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white shadow-md transition-all text-center cursor-pointer"
+                >
+                  <QrCode className="w-3.5 h-3.5" />
+                  <span>
+                    Pay with UPI ({isYearly ? `₹${inrAnnual.toLocaleString()}/yr` : `₹${inrMonthly.toLocaleString()}/mo`})
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-white/20 text-[10px] font-bold">
+                    0% Fee
+                  </span>
+                </button>
+              )}
+
               <a
                 href={checkoutUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="w-full inline-flex items-center justify-center gap-2 text-xs font-bold px-4 py-2.5 rounded-xl btn-accent shadow-md hover:opacity-95 transition-all text-center"
+                className={`w-full inline-flex items-center justify-center gap-2 text-xs font-bold px-4 py-2.5 rounded-xl transition-all text-center ${
+                  youpiEnabled
+                    ? 'border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/80 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                    : 'btn-accent shadow-md hover:opacity-95'
+                }`}
               >
                 <span>
                   {currency === 'INR'
@@ -322,7 +358,9 @@ export default function PricingPage() {
                 <ExternalLink className="w-3.5 h-3.5" />
               </a>
               <p className="text-[10px] text-center text-zinc-500">
-                Instant License Key delivered • Cancel anytime • Tax Invoice included
+                {youpiEnabled
+                  ? 'Instant UPI activation (0% fee) via YouPI-PG or global cards via Gumroad'
+                  : 'Instant License Key delivered • Cancel anytime • Tax Invoice included'}
               </p>
             </div>
           </div>
@@ -541,7 +579,7 @@ export default function PricingPage() {
                 What payment methods are supported?
               </div>
               <p className="text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                Gumroad handles payments securely and accepts all major Credit/Debit Cards, Apple Pay, Google Pay, and PayPal.
+                We support instant INR UPI payments with 0% gateway fees via YouPI-PG (GPay, PhonePe, Paytm, BHIM), as well as global Credit/Debit Cards, Apple Pay, Google Pay, and PayPal via Gumroad.
               </p>
             </div>
 
@@ -649,6 +687,13 @@ Thank you!`;
           </div>
         </div>
       )}
+
+      <YoupiCheckoutModal
+        isOpen={youpiModalOpen}
+        onClose={() => setYoupiModalOpen(false)}
+        planId={isYearly ? 'annual' : 'pro'}
+        onActivated={() => navigate('/dashboard/billing')}
+      />
 
       <Footer />
     </div>

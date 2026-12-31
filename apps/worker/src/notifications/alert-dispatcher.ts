@@ -2,6 +2,8 @@ import { db, cronJobs, cronJobRuns, notificationChannels, subscriptions, organiz
 import { eq, and, desc } from 'drizzle-orm';
 import IORedis from 'ioredis';
 import nodemailer from 'nodemailer';
+import { validateSafeUrl } from '../security/safe-dispatcher';
+import { isPaidPlan } from '@cron-saas/shared';
 
 let redisClient: IORedis | null = null;
 function getRedis(): IORedis {
@@ -138,42 +140,57 @@ export async function checkAndDispatchAlerts(
         const type = (ch.type || '').toLowerCase();
 
         if (type === 'slack') {
+          await validateSafeUrl(target);
           await fetch(target, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               text: `🚨 *[Samast Cron Alert]* ${title}\n${message}`,
             }),
+            redirect: 'manual',
             signal: AbortSignal.timeout(10000),
           });
         } else if (type === 'discord') {
+          await validateSafeUrl(target);
           await fetch(target, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               content: `🚨 **[Samast Cron Alert]** ${title}\n${message}`,
             }),
+            redirect: 'manual',
             signal: AbortSignal.timeout(10000),
           });
         } else if (type === 'email') {
-          // 1. Quota Check: Enforce 50 email alerts/month for Free tier (Unlimited for Pro)
+          // 1. Quota Check: Enforce 50 email alerts/month for Free tier (Unlimited/higher for Pro/Annual/Enterprise)
           const [sub] = await db
-            .select({ plan: subscriptions.plan, gumroadStatus: subscriptions.gumroadStatus })
+            .select({
+              plan: subscriptions.plan,
+              billingStatus: subscriptions.billingStatus,
+              gumroadStatus: subscriptions.gumroadStatus,
+            })
             .from(subscriptions)
             .where(eq(subscriptions.organizationId, job.organizationId))
             .limit(1);
 
-          let isPro = sub?.plan === 'PRO' && sub?.gumroadStatus !== 'EXPIRED' && sub?.gumroadStatus !== 'REFUNDED';
-          if (!isPro) {
+          let isPaidOrg =
+            isPaidPlan(sub?.plan) &&
+            sub?.billingStatus !== 'CANCELLED' &&
+            sub?.gumroadStatus !== 'EXPIRED' &&
+            sub?.gumroadStatus !== 'REFUNDED';
+
+          if (!isPaidOrg) {
             const [org] = await db
               .select({ planId: organizations.planId })
               .from(organizations)
               .where(eq(organizations.id, job.organizationId))
               .limit(1);
-            if (org?.planId === 'pro') isPro = true;
+            if (isPaidPlan(org?.planId)) {
+              isPaidOrg = true;
+            }
           }
 
-          if (!isPro) {
+          if (!isPaidOrg) {
             try {
               const redis = getRedis();
               const now = new Date();
@@ -251,6 +268,7 @@ export async function checkAndDispatchAlerts(
           }
         } else {
           // Custom HTTP webhook
+          await validateSafeUrl(target);
           await fetch(target, {
             method: 'POST',
             headers: {
@@ -266,6 +284,7 @@ export async function checkAndDispatchAlerts(
               errorMessage,
               timestamp: new Date().toISOString(),
             }),
+            redirect: 'manual',
             signal: AbortSignal.timeout(10000),
           });
         }

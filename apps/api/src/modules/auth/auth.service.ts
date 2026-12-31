@@ -3,12 +3,13 @@ import {
   UnauthorizedException,
   ConflictException,
   Logger,
+  OnModuleInit,
 } from '@nestjs/common';
 import { db, users, organizations } from '@cron-saas/database';
 import { eq } from 'drizzle-orm';
 import * as bcrypt from 'bcryptjs';
 import * as jwt from 'jsonwebtoken';
-import { isPlatformAdmin, getPublicAppUrl, cleanEnv } from './auth-url.util';
+import { isPlatformAdmin, getPublicAppUrl, cleanEnv, resolveJwtSecret } from './auth-url.util';
 
 export interface JwtPayload {
   sub: string;
@@ -20,11 +21,15 @@ export interface JwtPayload {
 }
 
 @Injectable()
-export class AuthService {
+export class AuthService implements OnModuleInit {
   private readonly logger = new Logger(AuthService.name);
 
+  onModuleInit(): void {
+    resolveJwtSecret();
+  }
+
   private get jwtSecret(): string {
-    return cleanEnv(process.env.JWT_SECRET) || 'samast_cron_jwt_secret_change_in_production_2026';
+    return resolveJwtSecret();
   }
 
   signToken(payload: Omit<JwtPayload, 'iat' | 'exp'>): string {

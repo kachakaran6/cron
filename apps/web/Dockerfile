@@ -11,5 +11,6 @@ RUN pnpm --filter @cron-saas/web build
 FROM nginx:alpine AS runner
 COPY --from=builder /app/apps/web/dist /usr/share/nginx/html
 COPY apps/web/nginx.conf /etc/nginx/conf.d/default.conf
+ENV API_UPSTREAM=http://api:4000
 EXPOSE 80
-CMD ["nginx", "-g", "daemon off;"]
+CMD ["sh", "-c", "sed -i \"s|http://api:4000|${API_UPSTREAM:-http://api:4000}|g\" /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'"]

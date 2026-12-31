@@ -41,3 +41,19 @@ jobs:
           file: apps/web/Dockerfile
           push: true
           tags: ghcr.io/${{ github.repository_owner }}/cron-web:latest
+
+      - name: Build & Push Scheduler Image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: apps/scheduler/Dockerfile
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/cron-scheduler:latest
+
+      - name: Build & Push Worker Image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: apps/worker/Dockerfile
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/cron-worker:latest

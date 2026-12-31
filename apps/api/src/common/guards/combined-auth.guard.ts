@@ -1,9 +1,9 @@
-import { Injectable, CanActivate, ExecutionContext } from '@nestjs/common';
+import { Injectable, CanActivate, ExecutionContext, OnModuleInit } from '@nestjs/common';
 import * as crypto from 'node:crypto';
 import * as jwt from 'jsonwebtoken';
 import { db, apiKeys, organizations } from '@cron-saas/database';
 import { eq } from 'drizzle-orm';
-import { cleanEnv } from '../../modules/auth/auth-url.util';
+import { cleanEnv, resolveJwtSecret } from '../../modules/auth/auth-url.util';
 
 /**
  * CombinedAuthGuard
@@ -12,10 +12,13 @@ import { cleanEnv } from '../../modules/auth/auth-url.util';
  *   2. JWT:     Authorization: Bearer <jwt-token>
  *
  * In production, falls back to 401 if neither is valid.
- * In development (NODE_ENV !== 'production'), falls back to a default org ID.
+ * In development (ALLOW_DEV_AUTH_BYPASS === 'true' && NODE_ENV === 'development'), falls back to a default org ID.
  */
 @Injectable()
-export class CombinedAuthGuard implements CanActivate {
+export class CombinedAuthGuard implements CanActivate, OnModuleInit {
+  onModuleInit(): void {
+    resolveJwtSecret();
+  }
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const req = context.switchToHttp().getRequest();
     const apiKeyHeader = req.headers['x-api-key'] || this.extractBearer(req.headers['authorization']);
@@ -49,8 +52,8 @@ export class CombinedAuthGuard implements CanActivate {
     // 2. Try JWT Bearer
     const bearerToken = this.extractBearer(authorizationHeader);
     if (bearerToken && !bearerToken.startsWith('cr_live_')) {
+      const jwtSecret = resolveJwtSecret();
       try {
-        const jwtSecret = cleanEnv(process.env.JWT_SECRET) || 'samast_cron_jwt_secret_change_in_production_2026';
         const payload = jwt.verify(bearerToken, jwtSecret) as any;
         req.userId = payload.sub || payload.userId;
         req.userEmail = payload.email;
@@ -131,8 +134,11 @@ export class CombinedAuthGuard implements CanActivate {
       }
     }
 
-    // 3. Development fallback (never expose in production)
-    if (process.env.NODE_ENV !== 'production') {
+    // 3. Development fallback (only when explicitly enabled in development)
+    if (
+      cleanEnv(process.env.ALLOW_DEV_AUTH_BYPASS) === 'true' &&
+      cleanEnv(process.env.NODE_ENV) === 'development'
+    ) {
       req.organizationId = process.env.DEFAULT_ORG_ID || '00000000-0000-0000-0000-000000000000';
       req.userId = process.env.DEFAULT_USER_ID || '00000000-0000-0000-0000-000000000001';
       req.authType = 'DEVELOPMENT_FALLBACK';

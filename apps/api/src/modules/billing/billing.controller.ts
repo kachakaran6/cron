@@ -1,22 +1,29 @@
-import { Controller, Get, Post, Body, UseGuards, Req, Query } from '@nestjs/common';
+import { Controller, Get, Post, Body, UseGuards, Req, Query, Param } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiSecurity } from '@nestjs/swagger';
 import { CombinedAuthGuard } from '../../common/guards/combined-auth.guard';
 import { AdminGuard } from '../../common/guards/admin.guard';
 import { BillingService } from './billing.service';
 import { VerifyLicenseDto } from './dto/verify-license.dto';
 import { UpdateGumroadConfigDto } from './dto/update-config.dto';
+import { CreateYoupiSessionDto } from './dto/create-youpi-session.dto';
 
 @ApiTags('Billing & Gumroad')
 @Controller()
 export class BillingController {
   constructor(private readonly billingService: BillingService) {}
 
-  // ── Public Pricing Tiers ───────────────────────────────────────────────────
+  // ── Public Pricing Tiers & Gateway Config ──────────────────────────────────
 
   @Get('gumroad/tiers')
-  @ApiOperation({ summary: 'Get public pricing tiers and checkout URLs' })
+  @ApiOperation({ summary: 'Get public pricing tiers, checkout URLs, and gateway availability' })
   async getTiers(@Query('email') email?: string) {
     return this.billingService.getTiers(email);
+  }
+
+  @Get('billing/config')
+  @ApiOperation({ summary: 'Get enabled payment gateways and billing configuration' })
+  async getBillingConfig() {
+    return this.billingService.getBillingConfig();
   }
 
   // ── Authenticated User Subscription ────────────────────────────────────────
@@ -43,6 +50,24 @@ export class BillingController {
   @ApiOperation({ summary: 'Re-sync current subscription with Gumroad API' })
   async syncSubscription(@Req() req: any) {
     return this.billingService.syncSubscription(req.userId, req.organizationId);
+  }
+
+  // ── YouPI-PG UPI Payment Gateway ───────────────────────────────────────────
+
+  @Post('billing/youpi/session')
+  @ApiSecurity('dashboard-jwt')
+  @UseGuards(CombinedAuthGuard)
+  @ApiOperation({ summary: 'Create a YouPI-PG payment session for Pro or Annual plan' })
+  async createYoupiSession(@Req() req: any, @Body() dto: CreateYoupiSessionDto) {
+    return this.billingService.createYoupiSession(req.userId, req.organizationId, dto);
+  }
+
+  @Get('billing/youpi/status/:paymentId')
+  @ApiSecurity('dashboard-jwt')
+  @UseGuards(CombinedAuthGuard)
+  @ApiOperation({ summary: 'Check YouPI-PG payment status and activate plan on completion' })
+  async getYoupiPaymentStatus(@Req() req: any, @Param('paymentId') paymentId: string) {
+    return this.billingService.getYoupiPaymentStatus(req.userId, req.organizationId, paymentId);
   }
 
   // ── Admin Gumroad Management ───────────────────────────────────────────────

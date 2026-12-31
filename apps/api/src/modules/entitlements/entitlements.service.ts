@@ -1,4 +1,5 @@
 import { Injectable, ForbiddenException, Logger } from '@nestjs/common';
+import * as crypto from 'node:crypto';
 import {
   db,
   cronJobs,
@@ -7,8 +8,10 @@ import {
   entitlements,
   notificationChannels,
   statusPages,
+  systemSettings,
 } from '@cron-saas/database';
-import { count, eq } from 'drizzle-orm';
+import { count, eq, sql } from 'drizzle-orm';
+import { isPaidPlan, normalizePlanId, PlanTier } from '@cron-saas/shared';
 import {
   PlansPricingService,
   PlanFeatures,
@@ -46,27 +49,59 @@ export interface PlanCapabilities {
 @Injectable()
 export class EntitlementsService {
   private readonly logger = new Logger(EntitlementsService.name);
-  private monthlyEmailUsage = new Map<string, { count: number; month: string }>();
 
   constructor(private readonly plansPricingService: PlansPricingService) {}
 
-  private getMonthlyEmailCount(organizationId: string): number {
-    const currentMonth = new Date().toISOString().slice(0, 7);
-    const record = this.monthlyEmailUsage.get(organizationId);
-    if (!record || record.month !== currentMonth) {
-      this.monthlyEmailUsage.set(organizationId, { count: 0, month: currentMonth });
-      return 0;
-    }
-    return record.count;
+  private getMonthlyEmailUsageKey(organizationId: string, month: string): string {
+    const safeOrgId =
+      organizationId.length <= 44
+        ? organizationId
+        : crypto.createHash('sha256').update(organizationId).digest('hex').slice(0, 36);
+    return `email_usage:${safeOrgId}:${month}`;
   }
 
-  recordEmailSent(organizationId: string): void {
+  private async getMonthlyEmailCount(organizationId: string): Promise<number> {
     const currentMonth = new Date().toISOString().slice(0, 7);
-    const record = this.monthlyEmailUsage.get(organizationId);
-    if (!record || record.month !== currentMonth) {
-      this.monthlyEmailUsage.set(organizationId, { count: 1, month: currentMonth });
-    } else {
-      record.count += 1;
+    const key = this.getMonthlyEmailUsageKey(organizationId, currentMonth);
+    try {
+      const [row] = await db
+        .select({ value: systemSettings.value })
+        .from(systemSettings)
+        .where(eq(systemSettings.key, key))
+        .limit(1);
+      const val = row?.value as { count?: number } | undefined;
+      return typeof val?.count === 'number' ? val.count : 0;
+    } catch (err: any) {
+      this.logger.warn(`Failed to read monthly email usage for ${organizationId}: ${err.message}`);
+      return 0;
+    }
+  }
+
+  async recordEmailSent(organizationId: string): Promise<void> {
+    const currentMonth = new Date().toISOString().slice(0, 7);
+    const key = this.getMonthlyEmailUsageKey(organizationId, currentMonth);
+    try {
+      await db
+        .insert(systemSettings)
+        .values({
+          key,
+          value: { count: 1, organizationId, month: currentMonth },
+          updatedAt: new Date(),
+          updatedBy: 'entitlements-service',
+        })
+        .onConflictDoUpdate({
+          target: systemSettings.key,
+          set: {
+            value: sql`jsonb_set(
+              COALESCE(${systemSettings.value}, '{"count":0}'::jsonb),
+              '{count}',
+              to_jsonb(COALESCE((${systemSettings.value}->>'count')::int, 0) + 1)
+            )`,
+            updatedAt: new Date(),
+          },
+        });
+    } catch (err: any) {
+      this.logger.warn(`Failed to record monthly email usage for ${organizationId}: ${err.message}`);
     }
   }
 
@@ -81,13 +116,20 @@ export class EntitlementsService {
         .where(eq(subscriptions.organizationId, organizationId))
         .limit(1);
 
-      let activePlan: 'FREE' | 'PRO' | 'ANNUAL' | 'ENTERPRISE' = 'FREE';
+      let activePlan: PlanTier = 'FREE';
 
-      if (sub && sub.billingStatus !== 'CANCELLED' && sub.gumroadStatus !== 'EXPIRED' && sub.gumroadStatus !== 'REFUNDED') {
-        const p = (sub.plan || 'FREE').toUpperCase();
-        if (p === 'ENTERPRISE') activePlan = 'ENTERPRISE';
-        else if (p === 'ANNUAL') activePlan = 'ANNUAL';
-        else if (p === 'PRO') activePlan = 'PRO';
+      const isSubActive =
+        sub &&
+        sub.billingStatus !== 'CANCELLED' &&
+        sub.billingStatus !== 'CANCELED' &&
+        sub.billingStatus !== 'EXPIRED' &&
+        sub.gumroadStatus !== 'CANCELLED' &&
+        sub.gumroadStatus !== 'EXPIRED' &&
+        sub.gumroadStatus !== 'REFUNDED' &&
+        (!sub.expiresAt || new Date(sub.expiresAt).getTime() > Date.now());
+
+      if (isSubActive) {
+        activePlan = normalizePlanId(sub.plan).toUpperCase() as PlanTier;
       }
 
       if (activePlan === 'FREE') {
@@ -99,14 +141,11 @@ export class EntitlementsService {
           .limit(1);
 
         if (org?.planId) {
-          const orgPlan = org.planId.toLowerCase();
-          if (orgPlan === 'enterprise') activePlan = 'ENTERPRISE';
-          else if (orgPlan === 'annual') activePlan = 'ANNUAL';
-          else if (orgPlan === 'pro') activePlan = 'PRO';
+          activePlan = normalizePlanId(org.planId).toUpperCase() as PlanTier;
         }
       }
 
-      // Check entitlements table override
+      // Check entitlements table override (never downgrade an active higher tier)
       const [ent] = await db
         .select()
         .from(entitlements)
@@ -114,12 +153,17 @@ export class EntitlementsService {
         .limit(1);
 
       if (ent) {
-        if (ent.maxJobs >= 5000) activePlan = 'ENTERPRISE';
-        else if (ent.maxJobs >= 1000 || ent.historyRetentionDays >= 90) activePlan = 'ANNUAL';
-        else if (ent.maxJobs >= 500) activePlan = 'PRO';
+        const tierRank: Record<PlanTier, number> = { FREE: 0, PRO: 1, ANNUAL: 2, ENTERPRISE: 3 };
+        let entPlan: PlanTier = 'FREE';
+        if (ent.maxJobs >= 5000) entPlan = 'ENTERPRISE';
+        else if (ent.maxJobs >= 1000 || ent.historyRetentionDays >= 90) entPlan = 'ANNUAL';
+        else if (ent.maxJobs >= 500) entPlan = 'PRO';
+        if (tierRank[entPlan] > tierRank[activePlan]) {
+          activePlan = entPlan;
+        }
       }
 
-      const planKey = (activePlan.toLowerCase() as 'free' | 'pro' | 'annual' | 'enterprise');
+      const planKey = normalizePlanId(activePlan);
       const planDef = settings.plans[planKey] || settings.plans.free;
 
       const quotas: PlanQuotas = {
@@ -249,13 +293,13 @@ export class EntitlementsService {
   async assertCanSendEmail(organizationId: string): Promise<void> {
     const caps = await this.getCapabilities(organizationId);
 
-    if (!caps.webhookAlerts && !caps.customSmtp && caps.maxMonthlyEmails <= 0) {
+    if (!isPaidPlan(caps.plan) && !caps.webhookAlerts && !caps.customSmtp && caps.maxMonthlyEmails <= 0) {
       throw new ForbiddenException(
         `Email alerts are disabled on your current ${caps.plan} plan. Please upgrade to Pro or Annual to enable alert dispatching.`
       );
     }
 
-    const currentUsage = this.getMonthlyEmailCount(organizationId);
+    const currentUsage = await this.getMonthlyEmailCount(organizationId);
     if (currentUsage >= caps.maxMonthlyEmails) {
       throw new ForbiddenException(
         `Monthly email quota reached for ${caps.plan} tier (${currentUsage}/${caps.maxMonthlyEmails} emails sent this month). Upgrade your plan to increase email quotas.`

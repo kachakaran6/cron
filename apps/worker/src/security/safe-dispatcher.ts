@@ -23,30 +23,44 @@ export async function validateSafeUrl(rawUrl: string): Promise<string> {
     throw new SecuritySSRFException(`Forbidden protocol: ${parsed.protocol}. Only http: and https: are allowed.`);
   }
 
-  const hostname = parsed.hostname;
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local')) {
+    throw new SecuritySSRFException(`SSRF Protection: Access to local hostname (${hostname}) is blocked.`);
+  }
 
-  // Resolve DNS to underlying IP addresses
-  const resolvedAddresses = await dns.lookup(hostname, { all: true });
+  // Resolve DNS to underlying IP addresses (or parse IP literal directly)
+  const resolvedAddresses = ipaddr.isValid(hostname)
+    ? [{ address: hostname }]
+    : await dns.lookup(hostname, { all: true });
+
   if (!resolvedAddresses || resolvedAddresses.length === 0) {
     throw new SecuritySSRFException(`Could not resolve hostname: ${hostname}`);
   }
 
+  const forbiddenRanges = new Set([
+    'unspecified',
+    'broadcast',
+    'multicast',
+    'linkLocal',
+    'loopback',
+    'private',
+    'uniqueLocal',
+    'reserved',
+    'carrierGradeNat',
+    'ipv4Mapped',
+    'rfc6052',
+    '6to4',
+    'teredo',
+  ]);
+
   for (const { address } of resolvedAddresses) {
-    const addr = ipaddr.parse(address);
+    let addr = ipaddr.parse(address);
+    if (addr.kind() === 'ipv6' && (addr as ipaddr.IPv6).isIPv4MappedAddress()) {
+      addr = (addr as ipaddr.IPv6).toIPv4Address();
+    }
+
     const range = addr.range();
-
-    // Check against forbidden ranges
-    const forbiddenRanges = [
-      'unspecified',
-      'broadcast',
-      'linkLocal',
-      'loopback',
-      'private',
-      'reserved',
-      'carrierGradeNat'
-    ];
-
-    if (forbiddenRanges.includes(range)) {
+    if (forbiddenRanges.has(range)) {
       throw new SecuritySSRFException(`SSRF Protection: Access to private/internal IP (${address}, ${range}) is blocked.`);
     }
 

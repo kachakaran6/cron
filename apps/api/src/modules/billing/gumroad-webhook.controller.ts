@@ -15,7 +15,12 @@ export class GumroadWebhookController {
     @Body() body: any,
     @Headers('x-gumroad-signature') signature?: string,
   ) {
-    const rawBody = typeof req.rawBody === 'string' ? req.rawBody : undefined;
+    const rawBody =
+      typeof req.rawBody === 'string'
+        ? req.rawBody
+        : Buffer.isBuffer(req.rawBody)
+          ? req.rawBody.toString('utf8')
+          : undefined;
     return this.billingService.handleWebhook(body, rawBody, signature);
   }
 }

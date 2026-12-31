@@ -33,6 +33,21 @@ export function cleanEnv(val?: string | null): string {
   return cleaned;
 }
 
+/**
+ * Resolves the JWT signing/verification secret.
+ * Throws if JWT_SECRET is unset when NODE_ENV === 'production'.
+ */
+export function resolveJwtSecret(): string {
+  const secret = cleanEnv(process.env.JWT_SECRET);
+  if (secret) {
+    return secret;
+  }
+  if (cleanEnv(process.env.NODE_ENV) === 'production') {
+    throw new Error('FATAL: JWT_SECRET environment variable must be set in production');
+  }
+  return 'samast_cron_dev_jwt_secret';
+}
+
 export function ensureHttpsForProduction(url: string): string {
   if (!url) return 'https://cron.samast.pro';
   if (url.includes('localhost') || url.includes('127.0.0.1')) {

@@ -13,21 +13,72 @@ export function createWorker() {
   return new Worker(
     'cron-execution-queue',
     async (job: Job) => {
-      const { cronJobId, url, method, headers, body, timeoutMs, attempt } = job.data;
+      const {
+        cronJobId,
+        url,
+        method,
+        headers,
+        body,
+        timeoutMs,
+        attempt,
+        saveResponses: payloadSaveResponses,
+        redirectSuccess: payloadRedirectSuccess,
+        authUsername: payloadAuthUsername,
+        authPassword: payloadAuthPassword,
+      } = job.data;
       const startedAt = new Date();
 
       try {
         // 1. Anti-SSRF Safety Check
         await validateSafeUrl(url);
 
-        // 2. Perform Outbound HTTP Request via undici
+        // Resolve job-level execution flags (from payload or DB fallback)
+        let saveResponses = payloadSaveResponses;
+        let redirectSuccess = payloadRedirectSuccess;
+        let authUsername = payloadAuthUsername;
+        let authPassword = payloadAuthPassword;
+
+        if (
+          saveResponses === undefined ||
+          redirectSuccess === undefined ||
+          (authUsername === undefined && authPassword === undefined)
+        ) {
+          const [dbJob] = await db
+            .select({
+              saveResponses: cronJobs.saveResponses,
+              redirectSuccess: cronJobs.redirectSuccess,
+              authUsername: cronJobs.authUsername,
+              authPassword: cronJobs.authPassword,
+            })
+            .from(cronJobs)
+            .where(eq(cronJobs.id, cronJobId))
+            .limit(1);
+
+          if (dbJob) {
+            saveResponses = saveResponses ?? dbJob.saveResponses;
+            redirectSuccess = redirectSuccess ?? dbJob.redirectSuccess;
+            authUsername = authUsername ?? dbJob.authUsername;
+            authPassword = authPassword ?? dbJob.authPassword;
+          }
+        }
+
+        // Build outbound headers, including HTTP Basic Auth if configured
+        const requestHeaders: Record<string, string> = {
+          'User-Agent': 'CronPlatform-Worker/1.0 (+https://yourcron.com/bot)',
+          ...(headers || {}),
+        };
+
+        if (authUsername && authPassword && !requestHeaders['Authorization'] && !requestHeaders['authorization']) {
+          const authCreds = Buffer.from(`${authUsername}:${authPassword}`).toString('base64');
+          requestHeaders['Authorization'] = `Basic ${authCreds}`;
+        }
+
+        // 2. Perform Outbound HTTP Request via undici (maxRedirections: 0 by default)
+        const httpMethod = method || 'GET';
         const { statusCode, headers: resHeaders, body: resBodyStream } = await request(url, {
-          method: method || 'GET',
-          headers: {
-            'User-Agent': 'CronPlatform-Worker/1.0 (+https://yourcron.com/bot)',
-            ...headers,
-          },
-          body,
+          method: httpMethod,
+          headers: requestHeaders,
+          body: httpMethod !== 'GET' && httpMethod !== 'HEAD' && body ? body : undefined,
           headersTimeout: timeoutMs || 10000,
           bodyTimeout: timeoutMs || 10000,
         });
@@ -35,7 +86,15 @@ export function createWorker() {
         const responseText = await resBodyStream.text();
         const finishedAt = new Date();
         const durationMs = finishedAt.getTime() - startedAt.getTime();
-        const isSuccess = statusCode >= 200 && statusCode < 300;
+        const is2xx = statusCode >= 200 && statusCode < 300;
+        const is3xxRedirect = redirectSuccess !== false && statusCode >= 300 && statusCode < 400;
+        const isSuccess = is2xx || is3xxRedirect;
+
+        const shouldSaveResponse = saveResponses !== false;
+        const storedResponseBody = shouldSaveResponse
+          ? responseText.slice(0, 10000)
+          : '[Response body not saved per job configuration]';
+        const storedResponseSize = shouldSaveResponse ? Buffer.byteLength(responseText, 'utf8') : 0;
 
         jobExecutionsTotal.inc({ status: isSuccess ? 'SUCCESS' : 'FAILED', http_status: String(statusCode) });
         jobExecutionDuration.observe(durationMs / 1000);
@@ -48,8 +107,9 @@ export function createWorker() {
           durationMs,
           status: isSuccess ? 'SUCCESS' : 'FAILED',
           httpStatus: statusCode,
-          responseSize: Buffer.byteLength(responseText, 'utf8'),
-          responseBody: responseText.slice(0, 10000), // Cap response body at 10KB
+          responseSize: storedResponseSize,
+          responseHeaders: shouldSaveResponse ? JSON.stringify(resHeaders) : null,
+          responseBody: storedResponseBody, // Cap response body at 10KB when saved
           errorMessage: isSuccess ? null : `HTTP Status ${statusCode}`,
           attemptNumber: attempt || 1,
           workerId,

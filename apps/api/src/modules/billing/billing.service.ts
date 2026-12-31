@@ -1,9 +1,11 @@
-import { Injectable, Logger, BadRequestException, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import { Injectable, Logger, BadRequestException, NotFoundException, UnauthorizedException, ForbiddenException } from '@nestjs/common';
 import { db, subscriptions, gumroadAccounts, gumroadSyncLogs, organizations, entitlements, users } from '@cron-saas/database';
-import { eq, and, desc, sql, count } from 'drizzle-orm';
+import { eq, and, desc, count } from 'drizzle-orm';
 import crypto from 'node:crypto';
+import type { YoupiPaymentStatus, PaidPlanId } from '@cron-saas/shared';
 import { EntitlementsService } from '../entitlements/entitlements.service';
 import { PlansPricingService, PlansAndPricingSettings, PricingConfig } from '../admin/plans-pricing.service';
+import { CreateYoupiSessionDto } from './dto/create-youpi-session.dto';
 
 export interface PublicPricingTier {
   id: string;
@@ -65,6 +67,33 @@ export class BillingService {
     webhookSecret: cleanEnv(process.env.GUMROAD_WEBHOOK_SECRET),
   };
 
+  private readonly youpiConfig = {
+    baseUrl: cleanEnv(process.env.YOUPI_BASE_URL).replace(/\/+$/, ''),
+    merchantId: cleanEnv(process.env.YOUPI_MERCHANT_ID),
+    apiKey: cleanEnv(process.env.YOUPI_API_KEY),
+    webhookSecret: cleanEnv(process.env.YOUPI_WEBHOOK_SECRET),
+  };
+
+  isYoupiEnabled(): boolean {
+    return Boolean(this.youpiConfig.baseUrl && this.youpiConfig.merchantId && this.youpiConfig.apiKey);
+  }
+
+  getBillingConfig() {
+    const youpiEnabled = this.isYoupiEnabled();
+    return {
+      gumroad: { enabled: true },
+      youpi: {
+        enabled: youpiEnabled,
+        currency: 'INR',
+        feeLabel: 'UPI 0% Fee',
+      },
+      gateways: {
+        gumroad: true,
+        youpi: youpiEnabled,
+      },
+    };
+  }
+
   /**
    * Return public pricing tier information and checkout links dynamically configured by admin
    */
@@ -76,6 +105,8 @@ export class BillingService {
     productPermalinkAnnual: string;
     productPermalinkInMonthly: string;
     productPermalinkInAnnual: string;
+    youpiEnabled: boolean;
+    gateways: { gumroad: boolean; youpi: boolean };
   }> {
     const settings = await this.plansPricingService.getSettings();
     const p = settings.pricing;
@@ -182,6 +213,8 @@ export class BillingService {
       },
     ];
 
+    const youpiEnabled = this.isYoupiEnabled();
+
     return {
       tiers,
       pricing: p,
@@ -190,6 +223,11 @@ export class BillingService {
       productPermalinkAnnual: checkoutUrlAnnual,
       productPermalinkInMonthly: checkoutUrlInMonthly,
       productPermalinkInAnnual: checkoutUrlInAnnual,
+      youpiEnabled,
+      gateways: {
+        gumroad: true,
+        youpi: youpiEnabled,
+      },
     };
   }
 
@@ -545,30 +583,33 @@ export class BillingService {
   async handleWebhook(payload: any, rawBody?: string, signature?: string) {
     const secret = this.runtimeConfig.webhookSecret;
 
-    // Optional HMAC signature check
-    if (secret && signature && rawBody) {
-      try {
-        const expectedSig = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
-        const isValid = crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSig));
-        if (!isValid) {
-          this.logger.warn('Gumroad webhook signature mismatch');
-          throw new UnauthorizedException('Invalid webhook signature');
-        }
-      } catch (err: any) {
-        this.logger.warn(`Signature verification failed: ${err.message}`);
+    // Fail-closed HMAC signature check when secret is configured
+    if (secret) {
+      if (!signature || !rawBody) {
+        this.logger.warn('Gumroad webhook rejected: missing signature or rawBody');
+        throw new UnauthorizedException('Missing webhook signature or raw body');
+      }
+
+      const expectedSig = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+      const sigBuf = Buffer.from(signature, 'utf8');
+      const expBuf = Buffer.from(expectedSig, 'utf8');
+
+      if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+        this.logger.warn('Gumroad webhook signature mismatch');
+        throw new UnauthorizedException('Invalid webhook signature');
       }
     }
 
-    const resourceName = (payload.resource_name || payload.event || '').toLowerCase();
-    const licenseKey = payload.license_key || payload.license_key_id || null;
-    const email = (payload.email || payload.buyer_email || '').toLowerCase().trim();
-    const subscriptionId = payload.subscription_id || payload.sale_id || null;
+    const resourceName = (payload?.resource_name || payload?.event || '').toLowerCase();
+    const licenseKey = payload?.license_key || payload?.license_key_id || null;
+    const email = (payload?.email || payload?.buyer_email || '').toLowerCase().trim();
+    const subscriptionId = payload?.subscription_id || payload?.sale_id || null;
 
     this.logger.log(`Received Gumroad webhook: event=${resourceName} email=${email} subId=${subscriptionId}`);
 
     // Map Gumroad event to status
     let status = 'ACTIVE';
-    let isPro = true;
+    let isPro = false;
 
     switch (resourceName) {
       case 'sale':
@@ -594,8 +635,20 @@ export class BillingService {
         isPro = false;
         break;
       default:
-        status = 'ACTIVE';
-        isPro = true;
+        this.logger.warn(`Ignoring unknown Gumroad webhook event: ${resourceName || '(empty)'}`);
+        await db.insert(gumroadSyncLogs).values({
+          userId: null,
+          eventType: 'WEBHOOK',
+          status: 'IGNORED',
+          gumroadSubscriptionId: subscriptionId,
+          licenseKey: licenseKey ? maskLicenseKey(licenseKey) : null,
+          details: {
+            event: resourceName,
+            buyerEmail: maskEmail(email),
+            reason: 'Unknown or unhandled Gumroad event',
+          },
+        });
+        return { success: true, status: 'IGNORED' };
     }
 
     // 1. Identify User
@@ -772,5 +825,482 @@ export class BillingService {
         webhookSecretConfigured: Boolean(this.runtimeConfig.webhookSecret),
       },
     };
+  }
+
+  // ── YouPI-PG Payment Gateway ───────────────────────────────────────────────
+
+  private mapYoupiStatus(rawStatus?: string): YoupiPaymentStatus {
+    const s = (rawStatus || '').toUpperCase();
+    if (s === 'SUCCESS' || s === 'OBSERVED_SUCCESS' || s === 'RECONCILED') return 'completed';
+    if (s === 'FAILED' || s === 'CANCELLED') return 'failed';
+    if (s === 'EXPIRED') return 'expired';
+    return 'pending';
+  }
+
+  private verifyYoupiHmac(message: string, secret: string, providedHeader: string): boolean {
+    const normalized = providedHeader.startsWith('sha256=')
+      ? providedHeader.slice('sha256='.length).trim()
+      : providedHeader.trim();
+    if (!/^[0-9a-fA-F]{64}$/.test(normalized)) {
+      return false;
+    }
+    const expectedHex = crypto.createHmac('sha256', secret).update(message).digest('hex');
+    const providedBuf = Buffer.from(normalized, 'hex');
+    const expectedBuf = Buffer.from(expectedHex, 'hex');
+    return providedBuf.length === expectedBuf.length && crypto.timingSafeEqual(providedBuf, expectedBuf);
+  }
+
+  /**
+   * Idempotently upgrade organization plan, subscription, and entitlements for a completed YouPI-PG payment.
+   */
+  private async activateYoupiPlanIdempotently(
+    userId: string,
+    organizationId: string,
+    planId: 'pro' | 'annual',
+    paymentId: string,
+    orderId?: string | null,
+    completedAt?: string | null,
+  ) {
+    const settings = await this.plansPricingService.getSettings();
+    const planDef = settings.plans[planId] || settings.plans.pro;
+    const dbPlan = planId === 'annual' ? 'ANNUAL' : 'PRO';
+    const paidAt = completedAt ? new Date(completedAt) : new Date();
+    const durationDays = planId === 'annual' ? 365 : 30;
+    const expiresAt = new Date(paidAt.getTime() + durationDays * 24 * 60 * 60 * 1000);
+
+    await db.transaction(async (tx) => {
+      const [existingSub] = await tx
+        .select()
+        .from(subscriptions)
+        .where(eq(subscriptions.organizationId, organizationId))
+        .limit(1);
+
+      if (existingSub) {
+        await tx
+          .update(subscriptions)
+          .set({
+            plan: dbPlan,
+            billingStatus: 'ACTIVE',
+            gumroadProductId: `youpi:${planId}`,
+            gumroadSubscriptionId: paymentId,
+            gumroadStatus: null,
+            subscribedSince: paidAt,
+            expiresAt,
+            lastSyncedAt: new Date(),
+            updatedAt: new Date(),
+          })
+          .where(eq(subscriptions.id, existingSub.id));
+      } else {
+        await tx.insert(subscriptions).values({
+          userId,
+          organizationId,
+          plan: dbPlan,
+          billingStatus: 'ACTIVE',
+          gumroadProductId: `youpi:${planId}`,
+          gumroadSubscriptionId: paymentId,
+          subscribedSince: paidAt,
+          expiresAt,
+          lastSyncedAt: new Date(),
+        });
+      }
+
+      await tx
+        .update(organizations)
+        .set({ planId, updatedAt: new Date() })
+        .where(eq(organizations.id, organizationId));
+
+      await tx
+        .insert(entitlements)
+        .values({
+          organizationId,
+          maxJobs: planDef.quotas.maxJobs,
+          minIntervalSeconds: planDef.quotas.minIntervalSeconds,
+          historyRetentionDays: planDef.quotas.historyRetentionDays,
+          customHeaders: planDef.features.customHeaders,
+          webhookAlerts: planDef.features.webhookAlerts,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: entitlements.organizationId,
+          set: {
+            maxJobs: planDef.quotas.maxJobs,
+            minIntervalSeconds: planDef.quotas.minIntervalSeconds,
+            historyRetentionDays: planDef.quotas.historyRetentionDays,
+            customHeaders: planDef.features.customHeaders,
+            webhookAlerts: planDef.features.webhookAlerts,
+            updatedAt: new Date(),
+          },
+        });
+    });
+
+    this.logger.log(`✓ YouPI-PG activated ${dbPlan} for org=${organizationId} paymentId=${paymentId} orderId=${orderId || '-'}`);
+  }
+
+  /**
+   * Create a YouPI-PG payment session (`POST /api/v1/payments`) for Pro or Annual plan.
+   */
+  async createYoupiSession(userId: string, organizationId: string, dto: CreateYoupiSessionDto) {
+    if (!this.isYoupiEnabled()) {
+      throw new BadRequestException('YouPI-PG payment gateway is not configured on this server.');
+    }
+
+    const settings = await this.plansPricingService.getSettings();
+    const amountInr = dto.planId === 'annual' ? settings.pricing.inrAnnual : settings.pricing.inrMonthly;
+    if (!Number.isFinite(amountInr) || amountInr <= 0) {
+      throw new BadRequestException(`Invalid INR price configured for plan ${dto.planId}`);
+    }
+
+    const [user] = await db
+      .select({ email: users.email, name: users.name })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+
+    const orgSlug = organizationId.replace(/-/g, '').slice(0, 12);
+    const orderId = `cron_${orgSlug}_${dto.planId}_${Date.now()}`;
+    const frontendBase = cleanEnv(process.env.FRONTEND_URL).replace(/\/+$/, '') || 'http://localhost:5173';
+    const returnUrl = dto.returnUrl || `${frontendBase}/billing?youpi=return`;
+    const method = dto.method || 'UPI';
+
+    const requestBody = {
+      orderId,
+      amount: amountInr.toFixed(2),
+      currency: 'INR',
+      method,
+      returnUrl,
+      customer: user
+        ? {
+            name: user.name || undefined,
+            email: user.email || undefined,
+          }
+        : undefined,
+      description: `Samast Cron ${dto.planId === 'annual' ? 'Annual VIP Pass' : 'Pro Platform'}`,
+      metadata: {
+        userId,
+        organizationId,
+        planId: dto.planId,
+      },
+    };
+
+    let data: any;
+    try {
+      const res = await fetch(`${this.youpiConfig.baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Merchant-Id': this.youpiConfig.merchantId,
+          'X-Merchant-Key': this.youpiConfig.apiKey,
+          'Idempotency-Key': orderId,
+        },
+        body: JSON.stringify(requestBody),
+        signal: AbortSignal.timeout(15000),
+      });
+      data = (await res.json().catch(() => ({}))) as any;
+      if (!res.ok) {
+        const msg = data?.message || data?.error || `YouPI-PG returned HTTP ${res.status}`;
+        throw new BadRequestException(msg);
+      }
+    } catch (err: any) {
+      if (err instanceof BadRequestException) throw err;
+      this.logger.error(`YouPI-PG create session error: ${err.message}`);
+      throw new BadRequestException(`Failed to connect to YouPI-PG: ${err.message}`);
+    }
+
+    await db.insert(gumroadSyncLogs).values({
+      userId,
+      eventType: 'YOUPI_SESSION',
+      status: 'PENDING',
+      gumroadSubscriptionId: data.paymentId || null,
+      licenseKey: data.orderId || orderId,
+      details: {
+        gateway: 'youpi',
+        userId,
+        organizationId,
+        planId: dto.planId,
+        paymentId: data.paymentId,
+        orderId: data.orderId || orderId,
+        amount: data.amount,
+        currency: data.currency || 'INR',
+        status: data.status,
+        checkoutUrl: data.checkoutUrl,
+      },
+    });
+
+    return {
+      sessionId: data.paymentId,
+      paymentId: data.paymentId,
+      orderId: data.orderId || orderId,
+      checkoutUrl: data.checkoutUrl,
+      amount: Number(data.amount ?? amountInr),
+      currency: data.currency || 'INR',
+      planId: dto.planId as PaidPlanId,
+      status: this.mapYoupiStatus(data.status),
+      rawStatus: data.status,
+      queuePosition: data.queuePosition ?? null,
+    };
+  }
+
+  /**
+   * Check YouPI-PG payment status (`GET /api/v1/payments/:id`) and idempotently activate plan on completion.
+   */
+  async getYoupiPaymentStatus(userId: string, organizationId: string, paymentId: string) {
+    if (!this.isYoupiEnabled()) {
+      throw new BadRequestException('YouPI-PG payment gateway is not configured on this server.');
+    }
+
+    let data: any;
+    try {
+      const res = await fetch(`${this.youpiConfig.baseUrl}/api/v1/payments/${encodeURIComponent(paymentId)}`, {
+        method: 'GET',
+        headers: {
+          'X-Merchant-Id': this.youpiConfig.merchantId,
+          'X-Merchant-Key': this.youpiConfig.apiKey,
+        },
+        signal: AbortSignal.timeout(12000),
+      });
+      data = (await res.json().catch(() => ({}))) as any;
+      if (res.status === 404) {
+        throw new NotFoundException('YouPI-PG payment session not found');
+      }
+      if (!res.ok) {
+        throw new BadRequestException(data?.message || data?.error || `YouPI-PG status error (${res.status})`);
+      }
+    } catch (err: any) {
+      if (err instanceof NotFoundException || err instanceof BadRequestException) throw err;
+      this.logger.error(`YouPI-PG status check error: ${err.message}`);
+      throw new BadRequestException(`Failed to fetch YouPI-PG payment status: ${err.message}`);
+    }
+
+    const meta = data?.metadata || {};
+    let sessionOrgId: string | undefined = meta.organizationId;
+    let sessionUserId: string | undefined = meta.userId;
+    let planId: 'pro' | 'annual' | undefined =
+      meta.planId === 'pro' || meta.planId === 'annual' ? meta.planId : undefined;
+
+    if (!sessionOrgId || !planId) {
+      const [sessionLog] = await db
+        .select()
+        .from(gumroadSyncLogs)
+        .where(
+          and(
+            eq(gumroadSyncLogs.eventType, 'YOUPI_SESSION'),
+            eq(gumroadSyncLogs.gumroadSubscriptionId, paymentId),
+          ),
+        )
+        .limit(1);
+
+      const details = (sessionLog?.details || {}) as Record<string, any>;
+      sessionOrgId = sessionOrgId || details.organizationId;
+      sessionUserId = sessionUserId || details.userId || sessionLog?.userId || undefined;
+      if (!planId && (details.planId === 'pro' || details.planId === 'annual')) {
+        planId = details.planId;
+      }
+    }
+
+    if (sessionOrgId && sessionOrgId !== organizationId) {
+      throw new ForbiddenException('You do not have access to this payment session.');
+    }
+
+    const mappedStatus = this.mapYoupiStatus(data.status);
+    let activated = false;
+
+    if (mappedStatus === 'completed' && planId) {
+      await this.activateYoupiPlanIdempotently(
+        sessionUserId || userId,
+        organizationId,
+        planId,
+        data.paymentId || paymentId,
+        data.orderId,
+        data.completedAt,
+      );
+      activated = true;
+    }
+
+    return {
+      sessionId: data.paymentId || paymentId,
+      paymentId: data.paymentId || paymentId,
+      orderId: data.orderId,
+      status: mappedStatus,
+      rawStatus: data.status,
+      settlementState: data.settlementState,
+      planId,
+      paidAt: data.completedAt || undefined,
+      activated,
+    };
+  }
+
+  /**
+   * Ingest signed inbound YouPI-PG webhooks (`/api/v1/webhooks/youpi`).
+   * Fails closed (401) if webhook secret, rawBody, or HMAC signature is missing or invalid.
+   */
+  async handleYoupiWebhook(
+    payload: any,
+    rawBody: string | undefined,
+    headers: {
+      event?: string;
+      signature?: string;
+      signatureV2?: string;
+      deliveryId?: string;
+      timestamp?: string;
+    },
+  ) {
+    const secret = this.youpiConfig.webhookSecret;
+    if (!secret) {
+      this.logger.warn('YouPI-PG webhook rejected: YOUPI_WEBHOOK_SECRET is not configured');
+      throw new UnauthorizedException('YouPI-PG webhook secret is not configured');
+    }
+
+    if (!rawBody) {
+      this.logger.warn('YouPI-PG webhook rejected: missing rawBody');
+      throw new UnauthorizedException('Missing raw webhook body');
+    }
+
+    const { signature, signatureV2, timestamp } = headers;
+    if (!signature && !signatureV2) {
+      this.logger.warn('YouPI-PG webhook rejected: missing signature headers');
+      throw new UnauthorizedException('Missing webhook signature');
+    }
+
+    if (signatureV2) {
+      if (!timestamp) {
+        throw new UnauthorizedException('Missing X-Gateway-Timestamp for v2 signature');
+      }
+      const tsMs = Number(timestamp);
+      if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > 7200000) {
+        throw new UnauthorizedException('Stale or invalid X-Gateway-Timestamp');
+      }
+      if (payload?.timestamp !== undefined && Number(payload.timestamp) !== tsMs) {
+        throw new UnauthorizedException('Webhook timestamp mismatch');
+      }
+      if (!this.verifyYoupiHmac(`${timestamp}.${rawBody}`, secret, signatureV2)) {
+        this.logger.warn('YouPI-PG webhook v2 signature mismatch');
+        throw new UnauthorizedException('Invalid webhook v2 signature');
+      }
+    }
+
+    if (signature && !this.verifyYoupiHmac(rawBody, secret, signature)) {
+      this.logger.warn('YouPI-PG webhook v1 signature mismatch');
+      throw new UnauthorizedException('Invalid webhook signature');
+    }
+
+    const event = (headers.event || payload?.event || '').toLowerCase().trim();
+    const deliveryId = headers.deliveryId || payload?.deliveryId || null;
+    const paymentId: string | null = payload?.paymentId || null;
+    const orderId: string | null = payload?.orderId || null;
+
+    // Deduplicate by deliveryId or (paymentId + event)
+    if (deliveryId) {
+      const [existingDelivery] = await db
+        .select({ id: gumroadSyncLogs.id })
+        .from(gumroadSyncLogs)
+        .where(
+          and(
+            eq(gumroadSyncLogs.eventType, 'YOUPI_WEBHOOK'),
+            eq(gumroadSyncLogs.status, 'SUCCESS'),
+            eq(gumroadSyncLogs.licenseKey, deliveryId),
+          ),
+        )
+        .limit(1);
+
+      if (existingDelivery) {
+        return { success: true, status: 'ALREADY_PROCESSED' };
+      }
+    }
+
+    const successEvents = new Set([
+      'payment.succeeded',
+      'payment.completed',
+      'payment.reconciled',
+      'payment.observed_success',
+      'payment.success',
+      'success',
+      'reconciled',
+      'observed_success',
+    ]);
+    const failureEvents = new Set([
+      'payment.failed',
+      'payment.cancelled',
+      'payment.expired',
+      'failed',
+      'cancelled',
+      'expired',
+    ]);
+
+    if (!successEvents.has(event)) {
+      const logStatus = failureEvents.has(event) ? 'FAILED' : 'IGNORED';
+      await db.insert(gumroadSyncLogs).values({
+        userId: null,
+        eventType: 'YOUPI_WEBHOOK',
+        status: logStatus,
+        gumroadSubscriptionId: paymentId,
+        licenseKey: deliveryId || orderId,
+        details: {
+          gateway: 'youpi',
+          event,
+          paymentId,
+          orderId,
+          settlementState: payload?.settlementState,
+        },
+      });
+      return { success: true, status: logStatus };
+    }
+
+    // Resolve userId, organizationId, planId from metadata or stored session log
+    const meta = payload?.metadata || {};
+    let matchedUserId: string | null = meta.userId || null;
+    let matchedOrgId: string | null = meta.organizationId || null;
+    let planId: 'pro' | 'annual' | null =
+      meta.planId === 'pro' || meta.planId === 'annual' ? meta.planId : null;
+
+    if ((!matchedUserId || !matchedOrgId || !planId) && paymentId) {
+      const [sessionLog] = await db
+        .select()
+        .from(gumroadSyncLogs)
+        .where(
+          and(
+            eq(gumroadSyncLogs.eventType, 'YOUPI_SESSION'),
+            eq(gumroadSyncLogs.gumroadSubscriptionId, paymentId),
+          ),
+        )
+        .limit(1);
+
+      const details = (sessionLog?.details || {}) as Record<string, any>;
+      matchedUserId = matchedUserId || details.userId || sessionLog?.userId || null;
+      matchedOrgId = matchedOrgId || details.organizationId || null;
+      if (!planId && (details.planId === 'pro' || details.planId === 'annual')) {
+        planId = details.planId;
+      }
+    }
+
+    if (matchedUserId && matchedOrgId && planId && paymentId) {
+      await this.activateYoupiPlanIdempotently(
+        matchedUserId,
+        matchedOrgId,
+        planId,
+        paymentId,
+        orderId,
+        payload?.completedAt,
+      );
+    }
+
+    await db.insert(gumroadSyncLogs).values({
+      userId: matchedUserId,
+      eventType: 'YOUPI_WEBHOOK',
+      status: matchedUserId && matchedOrgId && planId ? 'SUCCESS' : 'IGNORED',
+      gumroadSubscriptionId: paymentId,
+      licenseKey: deliveryId || orderId,
+      details: {
+        gateway: 'youpi',
+        event,
+        paymentId,
+        orderId,
+        organizationId: matchedOrgId,
+        planId,
+        utr: payload?.utr,
+        settlementState: payload?.settlementState,
+      },
+    });
+
+    return { success: true, status: 'PROCESSED' };
   }
 }

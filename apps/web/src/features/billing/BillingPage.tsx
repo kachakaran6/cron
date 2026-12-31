@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Link } from 'react-router-dom';
+import React, { useState, useEffect } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   CreditCard,
@@ -13,27 +13,34 @@ import {
   ShieldCheck,
   Clock,
   Layers,
-  HelpCircle,
+  QrCode,
 } from 'lucide-react';
 import {
   fetchUserSubscription,
   verifyGumroadLicense,
   syncGumroadSubscription,
   fetchGumroadTiers,
+  fetchBillingConfig,
+  YoupiStatusDTO,
 } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
+import YoupiCheckoutModal, { YOUPI_PENDING_PAYMENT_KEY } from './YoupiCheckoutModal';
 
 export default function BillingPage() {
   const { user } = useAuth();
   const queryClient = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [licenseKeyInput, setLicenseKeyInput] = useState('');
+  const [youpiPlan, setYoupiPlan] = useState<'pro' | 'annual'>('pro');
+  const [youpiModalOpen, setYoupiModalOpen] = useState(false);
+  const [resumePaymentId, setResumePaymentId] = useState<string | null>(null);
   const [verifyMessage, setVerifyMessage] = useState<{
     success: boolean;
     text: string;
     detail?: string;
   } | null>(null);
 
-  const { data: subscription, isLoading } = useQuery({
+  const { data: subscription } = useQuery({
     queryKey: ['user-subscription'],
     queryFn: fetchUserSubscription,
   });
@@ -42,6 +49,41 @@ export default function BillingPage() {
     queryKey: ['gumroad-tiers', user?.email],
     queryFn: () => fetchGumroadTiers(user?.email),
   });
+
+  const { data: billingConfig } = useQuery({
+    queryKey: ['billing-config'],
+    queryFn: fetchBillingConfig,
+  });
+
+  useEffect(() => {
+    const queryPaymentId =
+      searchParams.get('paymentId') || searchParams.get('youpi_payment_id');
+    const isYoupiReturn = searchParams.get('youpi_return') === '1';
+
+    if (queryPaymentId) {
+      setResumePaymentId(queryPaymentId);
+      setYoupiModalOpen(true);
+      return;
+    }
+
+    if (isYoupiReturn) {
+      try {
+        const raw = sessionStorage.getItem(YOUPI_PENDING_PAYMENT_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as { paymentId?: string; planId?: 'pro' | 'annual' };
+          if (parsed.paymentId) {
+            if (parsed.planId) setYoupiPlan(parsed.planId);
+            setResumePaymentId(parsed.paymentId);
+            setYoupiModalOpen(true);
+          }
+        }
+      } catch {
+        // Ignore storage errors
+      }
+      searchParams.delete('youpi_return');
+      setSearchParams(searchParams, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
 
   const verifyMutation = useMutation({
     mutationFn: (key: string) => verifyGumroadLicense(key),
@@ -88,6 +130,26 @@ export default function BillingPage() {
   const isPro = subscription?.isPro ?? false;
   const isGracePeriod = subscription?.isGracePeriod ?? false;
   const checkoutUrl = tiersData?.productPermalink || 'https://samast.gumroad.com/l/pro';
+  const youpiEnabled =
+    billingConfig?.youpi?.enabled ??
+    tiersData?.youpiEnabled ??
+    tiersData?.gateways?.youpi ??
+    false;
+  const inrMonthly = tiersData?.pricing?.inrMonthly ?? 399;
+  const inrAnnual = tiersData?.pricing?.inrAnnual ?? 2999;
+
+  const handleOpenYoupi = (plan: 'pro' | 'annual') => {
+    setResumePaymentId(null);
+    setYoupiPlan(plan);
+    setYoupiModalOpen(true);
+  };
+
+  const handleYoupiActivated = (status: YoupiStatusDTO) => {
+    setVerifyMessage({
+      success: true,
+      text: `YouPI-PG payment (${status.paymentId}) verified! Your ${(status.planId || youpiPlan).toUpperCase()} plan and entitlements are now active.`,
+    });
+  };
 
   return (
     <div className="space-y-6 max-w-5xl">
@@ -237,31 +299,103 @@ export default function BillingPage() {
           </div>
         </div>
 
-        {/* Quick Purchase CTA Card */}
-        <div className="p-5 sm:p-6 rounded-xl border border-indigo-500/20 bg-gradient-to-br from-indigo-500/5 via-purple-500/5 to-transparent dark:bg-zinc-950 flex flex-col justify-between shadow-sm">
-          <div>
-            <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-600 dark:text-indigo-400 uppercase tracking-wider">
-              <CreditCard className="w-4 h-4" />
-              <span>Gumroad Checkout</span>
+        {/* Payment Gateways: YouPI-PG (UPI 0% Fee) & Gumroad */}
+        <div className="space-y-4">
+          {/* YouPI-PG (UPI 0% Fee) Card */}
+          <div className="p-5 rounded-xl border border-emerald-500/30 bg-gradient-to-br from-emerald-500/5 via-teal-500/5 to-transparent dark:bg-zinc-950 flex flex-col justify-between shadow-sm">
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-600 dark:text-emerald-400 uppercase tracking-wider">
+                  <QrCode className="w-4 h-4" />
+                  <span>YouPI-PG (UPI)</span>
+                </div>
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
+                  {billingConfig?.youpi?.feeLabel || 'UPI 0% Fee'}
+                </span>
+              </div>
+              <h3 className="text-sm font-bold text-zinc-900 dark:text-zinc-100 mt-2">
+                Instant UPI Checkout (INR)
+              </h3>
+              <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-1 leading-relaxed">
+                Pay directly via any UPI app (GPay, PhonePe, Paytm, BHIM) with zero gateway fees and automatic plan activation.
+              </p>
+
+              {youpiEnabled && (
+                <div className="grid grid-cols-2 gap-2 mt-3">
+                  <button
+                    type="button"
+                    onClick={() => setYoupiPlan('pro')}
+                    className={`px-2.5 py-2 rounded-lg border text-left text-[11px] transition-all cursor-pointer ${
+                      youpiPlan === 'pro'
+                        ? 'border-emerald-500 bg-emerald-500/10 text-zinc-900 dark:text-zinc-100 font-semibold'
+                        : 'border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400'
+                    }`}
+                  >
+                    <div>Pro Monthly</div>
+                    <div className="font-mono font-bold">₹{inrMonthly.toLocaleString()}</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setYoupiPlan('annual')}
+                    className={`px-2.5 py-2 rounded-lg border text-left text-[11px] transition-all cursor-pointer ${
+                      youpiPlan === 'annual'
+                        ? 'border-emerald-500 bg-emerald-500/10 text-zinc-900 dark:text-zinc-100 font-semibold'
+                        : 'border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400'
+                    }`}
+                  >
+                    <div>Annual Pass</div>
+                    <div className="font-mono font-bold">₹{inrAnnual.toLocaleString()}</div>
+                  </button>
+                </div>
+              )}
             </div>
-            <h3 className="text-sm font-bold text-zinc-900 dark:text-zinc-100 mt-2">
-              Buy Pro via Gumroad
-            </h3>
-            <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-1 leading-relaxed">
-              Safe, seamless checkout with Credit Card, Apple Pay, Google Pay, or PayPal. Instant License Key provided on receipt.
-            </p>
+
+            <div className="mt-4 pt-3 border-t border-emerald-500/15">
+              {youpiEnabled ? (
+                <button
+                  type="button"
+                  onClick={() => handleOpenYoupi(youpiPlan)}
+                  className="w-full inline-flex items-center justify-center gap-2 text-xs font-semibold px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm transition-all cursor-pointer"
+                >
+                  <QrCode className="w-3.5 h-3.5" />
+                  <span>
+                    Pay ₹{(youpiPlan === 'annual' ? inrAnnual : inrMonthly).toLocaleString()} via UPI
+                  </span>
+                </button>
+              ) : (
+                <div className="text-[11px] text-zinc-500 text-center py-1.5">
+                  YouPI-PG UPI checkout is not enabled on this server.
+                </div>
+              )}
+            </div>
           </div>
 
-          <div className="mt-4 pt-4 border-t border-indigo-500/10">
-            <a
-              href={checkoutUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="w-full inline-flex items-center justify-center gap-2 text-xs font-semibold px-4 py-2.5 rounded-lg btn-accent shadow-sm hover:opacity-95 transition-all text-center"
-            >
-              <span>{isPro ? 'Manage on Gumroad' : 'Checkout on Gumroad'}</span>
-              <ExternalLink className="w-3.5 h-3.5" />
-            </a>
+          {/* Gumroad Checkout Card */}
+          <div className="p-5 rounded-xl border border-indigo-500/20 bg-gradient-to-br from-indigo-500/5 via-purple-500/5 to-transparent dark:bg-zinc-950 flex flex-col justify-between shadow-sm">
+            <div>
+              <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-600 dark:text-indigo-400 uppercase tracking-wider">
+                <CreditCard className="w-4 h-4" />
+                <span>Gumroad Checkout</span>
+              </div>
+              <h3 className="text-sm font-bold text-zinc-900 dark:text-zinc-100 mt-2">
+                Buy Pro via Gumroad
+              </h3>
+              <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-1 leading-relaxed">
+                Cards, Apple Pay, Google Pay, or PayPal. Instant License Key provided on receipt.
+              </p>
+            </div>
+
+            <div className="mt-4 pt-3 border-t border-indigo-500/10">
+              <a
+                href={checkoutUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="w-full inline-flex items-center justify-center gap-2 text-xs font-semibold px-4 py-2.5 rounded-lg btn-accent shadow-sm hover:opacity-95 transition-all text-center"
+              >
+                <span>{isPro ? 'Manage on Gumroad' : 'Checkout on Gumroad'}</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            </div>
           </div>
         </div>
       </div>
@@ -459,6 +593,17 @@ export default function BillingPage() {
           </table>
         </div>
       </div>
+
+      <YoupiCheckoutModal
+        isOpen={youpiModalOpen}
+        onClose={() => {
+          setYoupiModalOpen(false);
+          setResumePaymentId(null);
+        }}
+        planId={youpiPlan}
+        initialPaymentId={resumePaymentId}
+        onActivated={handleYoupiActivated}
+      />
     </div>
   );
 }

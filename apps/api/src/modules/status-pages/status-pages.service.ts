@@ -409,5 +409,74 @@ export class StatusPagesService implements OnModuleInit {
       monitors: monitorsDetails,
     };
   }
+
+  /**
+   * Resolve real-time badge status for a published status page (by UUID or slug).
+   */
+  async getBadgeStatus(idOrSlug: string): Promise<{ label: string; color: string }> {
+    if (idOrSlug === 'system-health' || idOrSlug === 'default') {
+      return { label: 'operational', color: '#10b981' };
+    }
+
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(idOrSlug);
+    const [page] = await db
+      .select()
+      .from(statusPages)
+      .where(
+        and(
+          isUuid ? eq(statusPages.id, idOrSlug) : eq(statusPages.slug, idOrSlug),
+          eq(statusPages.isPublished, true)
+        )
+      )
+      .limit(1);
+
+    if (!page) {
+      return { label: 'unknown', color: '#6b7280' };
+    }
+
+    const activeIncidents = Array.isArray(page.incidents)
+      ? page.incidents.filter((inc) => inc.status !== 'RESOLVED')
+      : [];
+
+    const hasMajorIncident = activeIncidents.some(
+      (inc) => inc.status === 'INVESTIGATING' || inc.status === 'IDENTIFIED'
+    );
+
+    let monitoredWithRunsCount = 0;
+    let failedCount = 0;
+
+    if (Array.isArray(page.monitoredJobIds) && page.monitoredJobIds.length > 0) {
+      const latestStatuses = await Promise.all(
+        page.monitoredJobIds.map(async (jobId) => {
+          const [lastRun] = await db
+            .select({ status: cronJobRuns.status })
+            .from(cronJobRuns)
+            .where(eq(cronJobRuns.cronJobId, jobId))
+            .orderBy(desc(cronJobRuns.startedAt))
+            .limit(1);
+          return lastRun?.status ?? null;
+        })
+      );
+
+      for (const status of latestStatuses) {
+        if (status !== null) {
+          monitoredWithRunsCount++;
+          if (status !== 'SUCCESS') {
+            failedCount++;
+          }
+        }
+      }
+    }
+
+    if ((monitoredWithRunsCount > 0 && failedCount === monitoredWithRunsCount) || hasMajorIncident) {
+      return { label: 'outage', color: '#ef4444' };
+    }
+
+    if (failedCount > 0 || activeIncidents.length > 0) {
+      return { label: 'degraded', color: '#f59e0b' };
+    }
+
+    return { label: 'operational', color: '#10b981' };
+  }
 }
 

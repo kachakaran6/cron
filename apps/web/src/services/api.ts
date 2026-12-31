@@ -520,6 +520,74 @@ export async function syncGumroadSubscription(): Promise<any> {
   });
 }
 
+export interface BillingConfigDTO {
+  gumroad: {
+    enabled: boolean;
+  };
+  youpi: {
+    enabled: boolean;
+    currency: string;
+    feeLabel: string;
+  };
+  gateways: {
+    gumroad: boolean;
+    youpi: boolean;
+  };
+}
+
+export interface YoupiCreateSessionPayload {
+  planId: 'pro' | 'annual';
+  returnUrl?: string;
+  method?: 'UPI' | 'MANUAL_UPI';
+}
+
+export interface YoupiSessionDTO {
+  sessionId: string;
+  paymentId: string;
+  orderId: string;
+  checkoutUrl: string;
+  amount: number;
+  currency: string;
+  planId: 'pro' | 'annual';
+  status: 'pending' | 'completed' | 'failed' | 'expired';
+  rawStatus?: string;
+  queuePosition?: number;
+  upiIntentUrl?: string;
+  qrCodeUrl?: string;
+  qrData?: string;
+}
+
+export interface YoupiStatusDTO {
+  sessionId: string;
+  paymentId: string;
+  orderId: string;
+  status: 'pending' | 'completed' | 'failed' | 'expired';
+  rawStatus?: string;
+  settlementState?: string;
+  planId?: 'pro' | 'annual';
+  paidAt?: string;
+  activated: boolean;
+}
+
+export async function fetchBillingConfig(): Promise<BillingConfigDTO> {
+  return request(`${API_BASE}/billing/config`);
+}
+
+export async function createYoupiSession(
+  payload: YoupiCreateSessionPayload,
+): Promise<YoupiSessionDTO> {
+  return request(`${API_BASE}/billing/youpi/session`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchYoupiPaymentStatus(
+  paymentId: string,
+): Promise<YoupiStatusDTO> {
+  return request(`${API_BASE}/billing/youpi/status/${encodeURIComponent(paymentId)}`);
+}
+
 export async function fetchGumroadTiers(email?: string): Promise<{
   tiers: PublicPricingTierDTO[];
   pricing?: PricingConfigDTO;
@@ -533,6 +601,11 @@ export async function fetchGumroadTiers(email?: string): Promise<{
   productPermalinkAnnual?: string;
   productPermalinkInMonthly?: string;
   productPermalinkInAnnual?: string;
+  youpiEnabled?: boolean;
+  gateways?: {
+    gumroad: boolean;
+    youpi: boolean;
+  };
 }> {
   const query = email ? `?email=${encodeURIComponent(email)}` : '';
   return request(`${API_BASE}/gumroad/tiers${query}`);

@@ -1,11 +1,13 @@
 import { Injectable, NotFoundException, ForbiddenException, Logger, OnModuleInit } from '@nestjs/common';
 import { db, cronJobs, cronJobRuns, organizations, notificationChannels, users } from '@cron-saas/database';
-import { eq, desc, and, lte, gte, count, inArray, or, isNull, sql } from 'drizzle-orm';
+import { eq, desc, and, lte, gte, count, inArray, ne, sql } from 'drizzle-orm';
 import * as cronParser from 'cron-parser';
+import * as dns from 'node:dns/promises';
+import * as net from 'node:net';
 import { Queue } from 'bullmq';
 import { CreateCronJobDto } from './dto/create-cron-job.dto';
 import { UpdateCronJobDto } from './dto/update-cron-job.dto';
-import { EntitlementsService } from '../entitlements/entitlements.service';
+import { EntitlementsService, PlanCapabilities } from '../entitlements/entitlements.service';
 import { NotificationsService } from '../notifications/notifications.service';
 
 @Injectable()
@@ -19,8 +21,8 @@ export class CronJobsService implements OnModuleInit {
   ) {}
 
   /**
-   * Initialize BullMQ queue lazily in lifecycle hook and launch the background
-   * scheduler ticker so scheduled and manual jobs execute reliably.
+   * Initialize BullMQ queue lazily in lifecycle hook and schedule retention log cleanup.
+   * Job scheduling is handled exclusively by the standalone @cron-saas/scheduler service.
    */
   async onModuleInit() {
     try {
@@ -48,39 +50,34 @@ export class CronJobsService implements OnModuleInit {
       this.executionQueue = null;
     }
 
-    // Start background ticker for scheduled jobs (checks every 10 seconds)
-    setInterval(async () => {
-      try {
-        const now = new Date();
-        const dueJobs = await db
-          .select()
-          .from(cronJobs)
-          .where(and(eq(cronJobs.enabled, true), lte(cronJobs.nextRunAt, now)))
-          .limit(25);
-
-        for (const job of dueJobs) {
-          // Advance nextRunAt first to prevent duplicate trigger races
-          const nextRun = this.calculateNextRun(job.schedule, job.timezone);
-          await db
-            .update(cronJobs)
-            .set({ nextRunAt: nextRun, updatedAt: new Date() })
-            .where(eq(cronJobs.id, job.id));
-
-          this.logger.log(`[Scheduler] Firing scheduled job ${job.name} (${job.id})`);
-          this.executeJob(job).catch((err) => {
-            this.logger.error(`[Scheduler] Execution failed for ${job.id}: ${err.message}`);
-          });
-        }
-      } catch (err: any) {
-        this.logger.warn(`Scheduler tick error: ${err.message}`);
-      }
-    }, 10000);
-
     // Initial 30-day retention cleanup on startup and recurring every 6 hours
     this.purgeOldLogs().catch(() => {});
     setInterval(() => {
       this.purgeOldLogs().catch(() => {});
     }, 6 * 60 * 60 * 1000);
+  }
+
+  private assertJobFeatureEntitlements(
+    caps: PlanCapabilities,
+    dto: Pick<CreateCronJobDto, 'timeoutMs' | 'headers' | 'retryCount'>,
+  ) {
+    if (dto.timeoutMs !== undefined && dto.timeoutMs > caps.timeoutMs) {
+      throw new ForbiddenException(
+        `Timeout ${dto.timeoutMs}ms exceeds your ${caps.plan} plan limit of ${caps.timeoutMs}ms. Upgrade your plan for longer timeouts.`,
+      );
+    }
+
+    if (!caps.customHeaders && dto.headers !== undefined && Object.keys(dto.headers).length > 0) {
+      throw new ForbiddenException(
+        `Custom HTTP headers are not available on the ${caps.plan} plan. Upgrade your plan to unlock custom headers.`,
+      );
+    }
+
+    if (!caps.autoRetries && dto.retryCount !== undefined && dto.retryCount > 0) {
+      throw new ForbiddenException(
+        `Automatic retries are not available on the ${caps.plan} plan. Upgrade your plan to unlock auto-retries.`,
+      );
+    }
   }
 
   calculateNextRun(schedule: string, timezone = 'UTC'): Date {
@@ -148,10 +145,12 @@ export class CronJobsService implements OnModuleInit {
       }
     }
 
-    // 2. Validate Entitlements (Job limit & minimum interval)
+    // 2. Validate Entitlements (Job limit, minimum interval, timeout, headers, retries)
     await this.entitlementsService.assertCanCreateJob(organizationId);
     const intervalSeconds = this.getScheduleIntervalSeconds(dto.schedule, dto.timezone);
     await this.entitlementsService.assertCanSetInterval(organizationId, intervalSeconds);
+    const caps = await this.entitlementsService.getCapabilities(organizationId);
+    this.assertJobFeatureEntitlements(caps, dto);
 
     // 3. Compute nextRunAt safely
     const nextRunAt = this.calculateNextRun(dto.schedule, dto.timezone);
@@ -167,9 +166,11 @@ export class CronJobsService implements OnModuleInit {
         method: dto.method || 'GET',
         schedule: dto.schedule,
         timezone: dto.timezone || 'UTC',
-        headers: dto.headers || {},
+        headers: caps.customHeaders ? (dto.headers || {}) : {},
         body: dto.body,
-        timeoutMs: dto.timeoutMs || 10000,
+        timeoutMs: Math.min(dto.timeoutMs ?? 10000, caps.timeoutMs),
+        retryCount: caps.autoRetries ? (dto.retryCount ?? 3) : 0,
+        retryDelayMs: dto.retryDelayMs ?? 5000,
         enabled: dto.enabled !== undefined ? dto.enabled : true,
         nextRunAt,
 
@@ -213,24 +214,26 @@ export class CronJobsService implements OnModuleInit {
       throw new NotFoundException('Cron job not found or you do not have permission to modify it');
     }
 
+    const caps = await this.entitlementsService.getCapabilities(resolvedOrgId);
+    this.assertJobFeatureEntitlements(caps, dto);
+
     // Validate Interval if schedule changed
     if (dto.schedule) {
       const intervalSeconds = this.getScheduleIntervalSeconds(dto.schedule, dto.timezone || existing.timezone);
       await this.entitlementsService.assertCanSetInterval(resolvedOrgId, intervalSeconds);
     }
 
-    // Check limits when re-enabling a disabled job
+    // Check limits when re-enabling a disabled job (consistent with createJob total-job cap)
     if (dto.enabled === true && !existing.enabled) {
-      const caps = await this.entitlementsService.getCapabilities(resolvedOrgId);
-      const [activeCount] = await db
+      const [otherJobsCount] = await db
         .select({ value: count() })
         .from(cronJobs)
-        .where(and(eq(cronJobs.organizationId, resolvedOrgId), eq(cronJobs.enabled, true)));
+        .where(and(eq(cronJobs.organizationId, resolvedOrgId), ne(cronJobs.id, id)));
 
-      const currentActive = activeCount?.value ? Number(activeCount.value) : 0;
-      if (currentActive >= caps.maxJobs) {
+      const otherJobs = otherJobsCount?.value ? Number(otherJobsCount.value) : 0;
+      if (otherJobs >= caps.maxJobs) {
         throw new ForbiddenException(
-          `Active job limit reached for ${caps.plan} tier (${currentActive}/${caps.maxJobs} active jobs). Upgrade to Pro to enable more jobs.`
+          `Job limit reached for ${caps.plan} tier (${otherJobs + 1}/${caps.maxJobs} jobs). Upgrade your plan or delete unused jobs to re-enable.`
         );
       }
 
@@ -257,6 +260,8 @@ export class CronJobsService implements OnModuleInit {
         ...(dto.headers !== undefined ? { headers: dto.headers } : {}),
         ...(dto.body !== undefined ? { body: dto.body } : {}),
         ...(dto.timeoutMs !== undefined ? { timeoutMs: dto.timeoutMs } : {}),
+        ...(dto.retryCount !== undefined ? { retryCount: dto.retryCount } : {}),
+        ...(dto.retryDelayMs !== undefined ? { retryDelayMs: dto.retryDelayMs } : {}),
         ...(dto.enabled !== undefined ? { enabled: dto.enabled } : {}),
         ...(dto.saveResponses !== undefined ? { saveResponses: dto.saveResponses } : {}),
         ...(dto.redirectSuccess !== undefined ? { redirectSuccess: dto.redirectSuccess } : {}),
@@ -541,9 +546,82 @@ export class CronJobsService implements OnModuleInit {
     }
   }
 
+  private isForbiddenIp(ip: string): boolean {
+    const cleanIp = ip.replace(/^\[|\]$/g, '').toLowerCase();
+    // Handle IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1)
+    if (cleanIp.startsWith('::ffff:')) {
+      return this.isForbiddenIp(cleanIp.slice(7));
+    }
+
+    if (net.isIPv4(cleanIp)) {
+      const parts = cleanIp.split('.').map(Number);
+      const [a, b] = parts;
+      if (a === 0) return true; // 0.0.0.0/8 unspecified
+      if (a === 10) return true; // 10.0.0.0/8 private
+      if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+      if (a === 127) return true; // 127.0.0.0/8 loopback
+      if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
+      if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 private
+      if (a === 192 && b === 168) return true; // 192.168.0.0/16 private
+      if (a === 192 && b === 0 && parts[2] === 0) return true; // 192.0.0.0/24 IETF protocol
+      if (a === 192 && b === 0 && parts[2] === 2) return true; // 192.0.2.0/24 TEST-NET-1
+      if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
+      if (a === 198 && b === 51 && parts[2] === 100) return true; // 198.51.100.0/24 TEST-NET-2
+      if (a === 203 && b === 0 && parts[2] === 113) return true; // 203.0.113.0/24 TEST-NET-3
+      if (a >= 224) return true; // multicast & reserved (224.0.0.0/4, 240.0.0.0/4)
+      return false;
+    }
+
+    if (net.isIPv6(cleanIp)) {
+      if (cleanIp === '::' || cleanIp === '::1') return true; // unspecified / loopback
+      if (cleanIp.startsWith('fe80:') || cleanIp.startsWith('fe9') || cleanIp.startsWith('fea') || cleanIp.startsWith('feb')) return true; // fe80::/10 link-local
+      if (cleanIp.startsWith('fc') || cleanIp.startsWith('fd')) return true; // fc00::/7 ULA + fd00:ec2::254 metadata
+      if (cleanIp.startsWith('ff')) return true; // ff00::/8 multicast
+      return false;
+    }
+
+    return true;
+  }
+
+  private async validateSafeTargetUrl(rawUrl: string): Promise<void> {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new Error('SSRF_BLOCKED: Invalid URL format');
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(`SSRF_BLOCKED: Forbidden protocol ${parsed.protocol}`);
+    }
+
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local')) {
+      throw new Error('SSRF_BLOCKED: Access to localhost/local domain is prohibited');
+    }
+
+    if (net.isIP(hostname)) {
+      if (this.isForbiddenIp(hostname)) {
+        throw new Error(`SSRF_BLOCKED: Access to private or reserved IP (${hostname}) is prohibited`);
+      }
+      return;
+    }
+
+    const resolved = await dns.lookup(hostname, { all: true });
+    if (!resolved || resolved.length === 0) {
+      throw new Error(`SSRF_BLOCKED: Could not resolve hostname ${hostname}`);
+    }
+
+    for (const { address } of resolved) {
+      if (this.isForbiddenIp(address)) {
+        throw new Error(`SSRF_BLOCKED: Resolved IP (${address}) is private or reserved`);
+      }
+    }
+  }
+
   /**
-   * Dispatches the HTTP call directly, enforces anti-SSRF protections, records
-   * execution run metrics in PostgreSQL, and updates the job's lastRunAt.
+   * Dispatches the HTTP call directly, enforces anti-SSRF protections (DNS + IP + no blind redirects),
+   * records execution run metrics in PostgreSQL, and updates the job's lastRunAt.
    */
   async executeJob(job: typeof cronJobs.$inferSelect): Promise<any> {
     const startedAt = new Date();
@@ -554,73 +632,62 @@ export class CronJobsService implements OnModuleInit {
     let responseHeaders = '';
 
     try {
-      // Basic SSRF security check
-      const parsedUrl = new URL(job.url);
-      const hostname = parsedUrl.hostname.toLowerCase();
-      if (
-        hostname === 'localhost' ||
-        hostname === '127.0.0.1' ||
-        hostname === '0.0.0.0' ||
-        hostname === '169.254.169.254' ||
-        hostname.startsWith('192.168.') ||
-        hostname.startsWith('10.') ||
-        (hostname.startsWith('172.') && Number(hostname.split('.')[1]) >= 16 && Number(hostname.split('.')[1]) <= 31)
-      ) {
-        status = 'BLOCKED_SSRF';
-        errorMessage = 'SSRF Protection: Access to private or loopback IP blocked';
-      } else {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), job.timeoutMs || 10000);
+      await this.validateSafeTargetUrl(job.url);
 
-        // Build headers, including HTTP Basic Auth if defined
-        const headers: Record<string, string> = {
-          'User-Agent': 'SamastCron-Worker/1.0 (+https://cron.samast.pro)',
-          ...((job.headers as Record<string, string>) || {}),
-        };
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), job.timeoutMs || 10000);
 
-        if (job.authUsername && job.authPassword && !headers['Authorization'] && !headers['authorization']) {
-          const authCreds = Buffer.from(`${job.authUsername}:${job.authPassword}`).toString('base64');
-          headers['Authorization'] = `Basic ${authCreds}`;
-        }
+      // Build headers, including HTTP Basic Auth if defined
+      const headers: Record<string, string> = {
+        'User-Agent': 'SamastCron-Worker/1.0 (+https://cron.samast.pro)',
+        ...((job.headers as Record<string, string>) || {}),
+      };
 
-        const res = await fetch(job.url, {
-          method: job.method || 'GET',
-          headers,
-          body: job.method !== 'GET' && job.body ? job.body : undefined,
-          signal: controller.signal,
-          redirect: 'follow',
-        });
-        clearTimeout(timeout);
-
-        httpStatus = res.status;
-        const rawBody = await res.text();
-        
-        // Save responses option check
-        if (job.saveResponses !== false) {
-          responseBody = rawBody.slice(0, 10000);
-        } else {
-          responseBody = '[Response body not saved per job configuration]';
-        }
-
-        // Determine success status: 2xx is always success; 3xx is success if redirectSuccess is true
-        const is2xx = res.status >= 200 && res.status < 300;
-        const is3xxRedirect = (job.redirectSuccess !== false) && res.status >= 300 && res.status < 400;
-
-        status = (is2xx || is3xxRedirect) ? 'SUCCESS' : 'FAILED';
-        if (status === 'FAILED') {
-          errorMessage = `HTTP ${res.status} ${res.statusText}`;
-        }
-
-        const headerObj: Record<string, string> = {};
-        res.headers.forEach((val, key) => {
-          headerObj[key] = val;
-        });
-        responseHeaders = JSON.stringify(headerObj);
+      if (job.authUsername && job.authPassword && !headers['Authorization'] && !headers['authorization']) {
+        const authCreds = Buffer.from(`${job.authUsername}:${job.authPassword}`).toString('base64');
+        headers['Authorization'] = `Basic ${authCreds}`;
       }
+
+      const res = await fetch(job.url, {
+        method: job.method || 'GET',
+        headers,
+        body: job.method !== 'GET' && job.method !== 'HEAD' && job.body ? job.body : undefined,
+        signal: controller.signal,
+        redirect: 'manual',
+      });
+      clearTimeout(timeout);
+
+      httpStatus = res.status;
+      const rawBody = await res.text();
+
+      // Save responses option check
+      if (job.saveResponses !== false) {
+        responseBody = rawBody.slice(0, 10000);
+      } else {
+        responseBody = '[Response body not saved per job configuration]';
+      }
+
+      // Determine success status: 2xx is always success; 3xx is success if redirectSuccess is true
+      const is2xx = res.status >= 200 && res.status < 300;
+      const is3xxRedirect = (job.redirectSuccess !== false) && res.status >= 300 && res.status < 400;
+
+      status = (is2xx || is3xxRedirect) ? 'SUCCESS' : 'FAILED';
+      if (status === 'FAILED') {
+        errorMessage = `HTTP ${res.status} ${res.statusText}`;
+      }
+
+      const headerObj: Record<string, string> = {};
+      res.headers.forEach((val, key) => {
+        headerObj[key] = val;
+      });
+      responseHeaders = JSON.stringify(headerObj);
     } catch (err: any) {
       if (err.name === 'AbortError') {
         status = 'TIMED_OUT';
         errorMessage = `Request timed out after ${job.timeoutMs || 10000}ms`;
+      } else if (typeof err.message === 'string' && err.message.startsWith('SSRF_BLOCKED:')) {
+        status = 'BLOCKED_SSRF';
+        errorMessage = err.message.replace('SSRF_BLOCKED: ', 'SSRF Protection: ');
       } else {
         status = 'FAILED';
         errorMessage = err.message || 'Execution error';
